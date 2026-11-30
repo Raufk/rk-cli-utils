@@ -22,6 +22,7 @@ _GHA_DRY_RUN=0            # 1 = validate locally only, no network, no token
 _GHA_TOKEN=""             # installation token (memory only)
 _GHA_JWT=""               # App JWT (memory only)
 _GHA_SESSION_REUSED=0     # 1 = token came from an enclosing `git-app session`
+_GHA_EXTRA_PERMS=""       # extra App permissions requested with token/session (e.g. "pull_requests issues")
 _GHA_KEEP_TOKEN=0         # 1 = do not revoke the token on exit (`git-app token`)
 _GHA_TOKEN_EXPIRES=""     # expires_at of the minted token (informational)
 _GHA_TMP_DIR=""
@@ -67,11 +68,11 @@ Actions:
     ls-remote [remote | repo-url]     List references in a remote repository
     check [repo-url | remote]         Validate configuration, App, installation
                                       and (optionally) repository access
-    session [--write] [--all-repos | --repo <url|remote>] [-- command [args...]]
+    session [--write] [--pull-requests] [--issues] [--all-repos | --repo <url|remote>] [-- command [args...]]
                                       Mint ONE token, run a command or shell with
                                       it, and revoke it on exit. git-app calls
                                       made inside reuse the token.
-    token [--write] [--all-repos | --repo <url|remote>]
+    token [--write] [--pull-requests] [--issues] [--all-repos | --repo <url|remote>]
                                       Mint ONE token and print ONLY the token on
                                       stdout. It is NOT revoked: it stays valid
                                       until it expires (1 hour). Use it as
@@ -131,6 +132,9 @@ executed, and secrets (tokens) are never read from them.
 
 Notes:
     push requires the App to have Contents: Read and write permission.
+    token/session request Contents: read by default. --write raises Contents to
+    write; --pull-requests and --issues each add that permission as write. The
+    flags combine, and the App must already hold every permission requested.
     Run add/commit/fetch/pull/push from inside the target Git working tree.
     "origin" is the Git remote name, not the local directory name.
     A session token is held in memory and in the environment of the session
@@ -734,7 +738,7 @@ _gha_http_fail() {
                 "Check GH_APP_INSTALLATION_ID, GH_HOST/GH_API_URL, and that the App is installed on this repository." ;;
         422)
             _gha_fail 3 "$context: request rejected (HTTP 422)$detail" \
-                "The repository is not part of this installation, or the App lacks the requested Contents permission." ;;
+                "The repository is not part of this installation, or the App lacks a requested permission (Contents${_GHA_EXTRA_PERMS:+, plus:$_GHA_EXTRA_PERMS}). Grant it in the App settings and accept the update on the installation." ;;
         429)
             _gha_fail 3 "$context: rate limited (HTTP 429)$detail" \
                 "Still limited after ${GIT_APP_RETRIES:-3} retries. Wait, or raise GIT_APP_RETRIES / GIT_APP_RETRY_DELAY." ;;
@@ -863,17 +867,30 @@ _gha_validate_installation() {
     _gha_log info "Installation $GH_APP_INSTALLATION_ID valid (account: ${login:-unknown})"
 }
 
+# Human-readable permission list, e.g. "contents: write, pull_requests: write".
+_gha_perm_label() {
+    local label="contents: $1" p
+    for p in $_GHA_EXTRA_PERMS; do label="$label, $p: write"; done
+    printf '%s' "$label"
+}
+
 # _gha_mint_token <read|write>
+# Extra permissions come from _GHA_EXTRA_PERMS (space-separated, each set to write).
 _gha_mint_token() {
-    local perm="$1" request granted token
+    local perm="$1" request granted token p
+    local -a extra=()
+    for p in $_GHA_EXTRA_PERMS; do extra+=("$p"); done
+    # Permissions object: contents plus each extra permission set to write.
+    local perms
+    perms="$(printf '%s\n' ${extra[@]+"${extra[@]}"} | jq -R -s --arg perm "$perm" \
+        'split("\n") | map(select(length > 0)) | map({(.): "write"}) | add + {contents: $perm}')"
     if [[ -n "$_GHA_REPO_NAME" ]]; then
-        request="$(jq -n --arg repo "$_GHA_REPO_NAME" --arg permission "$perm" \
-            '{repositories: [$repo], permissions: {contents: $permission}}')"
-        _gha_log info "Requesting installation token (contents: $perm) for ${_GHA_REPO_OWNER}/${_GHA_REPO_NAME}"
+        request="$(jq -n --arg repo "$_GHA_REPO_NAME" --argjson perms "$perms" \
+            '{repositories: [$repo], permissions: $perms}')"
+        _gha_log info "Requesting installation token ($(jq -r 'to_entries | map("\(.key): \(.value)") | join(", ")' <<< "$perms")) for ${_GHA_REPO_OWNER}/${_GHA_REPO_NAME}"
     else
-        request="$(jq -n --arg permission "$perm" \
-            '{permissions: {contents: $permission}}')"
-        _gha_log info "Requesting installation token (contents: $perm) for all installation repositories"
+        request="$(jq -n --argjson perms "$perms" '{permissions: $perms}')"
+        _gha_log info "Requesting installation token ($(jq -r 'to_entries | map("\(.key): \(.value)") | join(", ")' <<< "$perms")) for all installation repositories"
     fi
     _gha_api POST "${_GHA_API_BASE}/app/installations/${GH_APP_INSTALLATION_ID}/access_tokens" \
         "$_GHA_JWT" "$request"
@@ -892,6 +909,14 @@ _gha_mint_token() {
         _gha_fail 3 "Token does not carry the required Contents permission (wanted $perm, got '${granted:-none}')." \
             "Grant the App the Contents permission ($perm) in its settings and accept the update on the installation."
     fi
+    local extra_granted
+    for p in ${extra[@]+"${extra[@]}"}; do
+        extra_granted="$(_gha_json ".permissions.\"$p\" // empty")"
+        if [[ "$extra_granted" != "write" ]]; then
+            _gha_fail 3 "Token does not carry the required $p permission (wanted write, got '${extra_granted:-none}')." \
+                "Grant the App the $p permission (write) in its settings and accept the update on the installation."
+        fi
+    done
     _gha_log debug "Token granted contents: $granted (expires $(_gha_json '.expires_at // "unknown"'))"
 }
 
@@ -1287,12 +1312,12 @@ git_app() {
             case "${1:-}" in
                 init)
                     cat <<'EOF'
-export GH_APP_ID="$(get_secret git-app-id)"
-export GH_APP_INSTALLATION_ID="$(get_secret git-app-installation-id)"
-export GH_HOST="$(get_secret git-host)"
-export GIT_USER_NAME="$(get_secret git-user-name)"
-export GIT_USER_EMAIL="$(get_secret git-user-email)"
-export GH_APP_PRIVATE_KEY="$(get_secret git-app-private-key 2>/dev/null || get_secret git-cert 2>/dev/null)"
+export GH_APP_ID="$(get_secret git-app-id 2>/dev/null || get_env git-app-id 2>/dev/null)"
+export GH_APP_INSTALLATION_ID="$(get_secret git-app-installation-id 2>/dev/null || get_env git-app-installation-id 2>/dev/null)"
+export GH_HOST="$(get_secret git-host 2>/dev/null || get_env git-host 2>/dev/null)"
+export GIT_USER_NAME="$(get_secret git-user-name 2>/dev/null || get_env git-user-name 2>/dev/null)"
+export GIT_USER_EMAIL="$(get_secret git-user-email 2>/dev/null || get_env git-user-email 2>/dev/null)"
+export GH_APP_PRIVATE_KEY="$(get_secret git-app-private-key 2>/dev/null || get_secret git-cert 2>/dev/null || get_env git-app-private-key 2>/dev/null || get_env git-cert 2>/dev/null)"
 EOF
                     return 0
                     ;;
@@ -1494,6 +1519,8 @@ EOF
             while [[ $# -gt 0 ]]; do
                 case "$1" in
                     --write) perm="write"; shift ;;
+                    --pull-requests) _GHA_EXTRA_PERMS="$_GHA_EXTRA_PERMS pull_requests"; shift ;;
+                    --issues) _GHA_EXTRA_PERMS="$_GHA_EXTRA_PERMS issues"; shift ;;
                     --all-repos) all_repos=1; shift ;;
                     --repo)
                         [[ $# -ge 2 ]] || _gha_fail 2 "--repo requires a URL or remote name"
@@ -1507,7 +1534,7 @@ EOF
                         ;;
                     *)
                         _gha_fail 2 "Unknown $action argument: $1" \
-                            "Usage: rk git-app $action [--write] [--all-repos | --repo <url|remote>]$([[ "$action" == "session" ]] && printf ' [-- command [args...]]')" ;;
+                            "Usage: rk git-app $action [--write] [--pull-requests] [--issues] [--all-repos | --repo <url|remote>]$([[ "$action" == "session" ]] && printf ' [-- command [args...]]')" ;;
                 esac
             done
             if [[ "$all_repos" == "1" && -n "$target" ]]; then
@@ -1542,9 +1569,9 @@ EOF
         if [[ "$action" == "check" ]]; then
             _gha_log info "Would verify: App (GET /app), installation $GH_APP_INSTALLATION_ID${_GHA_REPO_NAME:+, repository ${_GHA_REPO_OWNER}/${_GHA_REPO_NAME}}"
         elif [[ -n "$_GHA_REPO_NAME" ]]; then
-            _gha_log info "Would verify installation $GH_APP_INSTALLATION_ID and mint a token (contents: $perm) for ${_GHA_REPO_OWNER}/${_GHA_REPO_NAME} on $GH_HOST"
+            _gha_log info "Would verify installation $GH_APP_INSTALLATION_ID and mint a token ($(_gha_perm_label "$perm")) for ${_GHA_REPO_OWNER}/${_GHA_REPO_NAME} on $GH_HOST"
         else
-            _gha_log info "Would verify installation $GH_APP_INSTALLATION_ID and mint a token (contents: $perm) for all installation repositories on $GH_HOST"
+            _gha_log info "Would verify installation $GH_APP_INSTALLATION_ID and mint a token ($(_gha_perm_label "$perm")) for all installation repositories on $GH_HOST"
         fi
         if [[ ${#_GHA_CMD[@]} -gt 0 ]]; then
             _gha_log info "Would run: git -c credential.helper= $(_gha_quote_cmd "${_GHA_CMD[@]}")"
@@ -1589,9 +1616,9 @@ EOF
             _gha_log warn "stdout is a terminal: the token is printed in clear text. Use TOKEN=\$(rk git-app token ...)"
         fi
         if [[ -n "$_GHA_REPO_NAME" ]]; then
-            _gha_log info "Token issued for ${_GHA_REPO_OWNER}/${_GHA_REPO_NAME} (contents: $perm), valid until ${_GHA_TOKEN_EXPIRES:-about 1 hour from now}. Not revoked; run 'rk git-app revoke' to revoke early."
+            _gha_log info "Token issued for ${_GHA_REPO_OWNER}/${_GHA_REPO_NAME} ($(_gha_perm_label "$perm")), valid until ${_GHA_TOKEN_EXPIRES:-about 1 hour from now}. Not revoked; run 'rk git-app revoke' to revoke early."
         else
-            _gha_log info "Token issued for all installation repositories (contents: $perm), valid until ${_GHA_TOKEN_EXPIRES:-about 1 hour from now}. Not revoked; run 'rk git-app revoke' to revoke early."
+            _gha_log info "Token issued for all installation repositories ($(_gha_perm_label "$perm")), valid until ${_GHA_TOKEN_EXPIRES:-about 1 hour from now}. Not revoked; run 'rk git-app revoke' to revoke early."
         fi
         printf '%s\n' "$_GHA_TOKEN"
         return 0
@@ -1606,7 +1633,7 @@ EOF
             local shell_path="${SHELL:-/bin/sh}"
             [[ -x "$shell_path" ]] || shell_path="/bin/sh"
             session_cmd=("$shell_path" -i)
-            _gha_log info "Session started for ${_GHA_REPO_OWNER}/${_GHA_REPO_NAME} (contents: $perm). Exit the shell to revoke the token."
+            _gha_log info "Session started for ${_GHA_REPO_OWNER}/${_GHA_REPO_NAME} ($(_gha_perm_label "$perm")). Exit the shell to revoke the token."
         fi
         # Ctrl-C belongs to the session command; a no-op trap (not "ignore") is
         # reset to default in the child, so the child still receives SIGINT.
