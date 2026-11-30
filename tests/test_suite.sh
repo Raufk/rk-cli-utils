@@ -95,6 +95,9 @@ test_assert "git-app ls-remote --dry-run" rk git-app --dry-run ls-remote https:/
 test_assert "git-app check --dry-run" rk git-app --dry-run check https://github.ibm.com/org/repo.git
 test_assert "git-app session --dry-run" rk git-app --dry-run session --repo https://github.ibm.com/org/repo.git -- echo "hello"
 test_assert "git-app token --dry-run" rk git-app --dry-run token --all-repos
+test_assert "git-app token --pull-requests --issues --dry-run" bash -c "rk git-app --dry-run token --all-repos --pull-requests --issues 2>&1 | grep -q 'contents: read, pull_requests: write, issues: write'"
+test_assert "git-app session --pull-requests --dry-run" bash -c "rk git-app --dry-run session --repo https://github.ibm.com/org/repo.git --pull-requests -- true 2>&1 | grep -q 'pull_requests: write'"
+test_assert "git-app token rejects unknown flag" bash -c "rk git-app --dry-run token --all-repos --bogus 2>/dev/null; [ \$? -eq 2 ]"
 test_assert "git-app revoke --dry-run" bash -c "GH_HOST=https://github.ibm.com GH_APP_TOKEN=ghs_test123 rk git-app --dry-run revoke"
 
 # 8. Raw PEM string support

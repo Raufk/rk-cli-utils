@@ -118,12 +118,15 @@ git-app push origin main
 # Validate credentials or run batch sessions
 git-app check
 git-app session --write -- make release
+
+# Token for CI that downloads private modules and comments on PRs
+export GITHUB_TOKEN=$(git-app token --all-repos --pull-requests)
 ```
 
 **Key Features:**
 
 - 🛡️ **Zero Token Leakage:** In-memory credential passing via `GIT_ASKPASS`, automatic token revocation on exit, and log redaction
-- 🎯 **Least Privilege:** Short-lived tokens scoped strictly to the target repository (`read` or `write`)
+- 🎯 **Least Privilege:** Short-lived tokens scoped strictly to the target repository (Contents `read` or `write`, plus opt-in `--pull-requests` / `--issues`)
 - 🔄 **Standard Git Passthrough:** Supports standard flags (`--depth`, `--branch`, `--force-with-lease`, `--rebase`, `--prune`, etc.)
 - 🏢 **Multi-Profile Support:** Manage multiple GitHub hosts, Apps, or organizations in a single config
 - 🔁 **Resilient:** Automatic retries with exponential back-off and rate-limit (`Retry-After`) handling
@@ -140,7 +143,7 @@ git-app session --write -- make release
 The installation script automatically detects your Linux distribution and installs the appropriate package:
 
 ```bash
-curl -fsSL -o install.sh https://raw.githubusercontent.com/Raufk/rk-cli-utils/main/install/install.sh && echo "06fdbc1d960e744d707ced345de4bf2815816404cc40183d33f8bc7de7d9df2d  install.sh" | sha256sum -c - && bash install.sh
+curl -fsSL -o install.sh https://raw.githubusercontent.com/Raufk/rk-cli-utils/main/install/install.sh && echo "2ec9ff6722d1a0a66e59d7e06156e48e14146614761f7e045412332b05ca1414  install.sh" | sha256sum -c - && bash install.sh
 ```
 
 The script is downloaded and checked against the SHA-256 above before it runs. If the check fails, nothing is executed. The hash changes whenever `install/install.sh` changes.

@@ -20,6 +20,7 @@ Tokens are minted on demand, scoped strictly to the targeted repository, held on
   - [Validation & Diagnosis (`check`)](#validation--diagnosis-check)
   - [Interactive / Batched Workflows (`session`)](#interactive--batched-workflows-session)
   - [Token Extraction (`token` & `revoke`)](#token-extraction-token--revoke)
+  - [Token Permissions](#token-permissions)
   - [Configuration Inspection (`config`)](#configuration-inspection-config)
 - [Features in Depth](#-features-in-depth)
   - [Git Options Pass-Through & Restrictions](#git-options-pass-through--restrictions)
@@ -260,10 +261,15 @@ git-app session --write -- make release
 
 # Open an interactive shell with active token
 git-app session --write
+
+# Session that can also comment on pull requests
+git-app session --write --pull-requests -- ./release-and-comment.sh
 ```
 
+`session` takes the same permission flags as `token` (see [Token Permissions](#token-permissions)).
+
 - Nested `git-app` commands automatically detect and reuse the session token without making additional token-minting API requests.
-- Validates token expiry and scope before reuse; automatically requests a fresh token if permissions are insufficient.
+- Validates token expiry, repository and Contents level (read/write) before reuse; automatically requests a fresh token if they do not match.
 - Revokes token upon session completion.
 
 ### Token Extraction (`token` & `revoke`)
@@ -280,9 +286,35 @@ TOKEN=$(git-app token --repo https://github.example.com/org/repo.git)
 # Mint a token with write permissions
 TOKEN=$(git-app token --write --all-repos)
 
+# Add permissions beyond Contents (each is granted as write; the App must have them)
+TOKEN=$(git-app token --repo https://github.example.com/org/repo.git --pull-requests)   # PR comments and reviews
+TOKEN=$(git-app token --repo https://github.example.com/org/repo.git --issues)           # issue comments
+
+# Flags combine: push access plus PR comments
+TOKEN=$(git-app token --write --all-repos --pull-requests)
+
 # Revoke early when finished
 printf '%s' "$TOKEN" | git-app revoke
 ```
+
+### Token Permissions
+
+`token` and `session` request only the permissions you ask for. Each flag adds one permission, and they can be combined in any order:
+
+| Flag | Permission on the token | Typical use |
+|---|---|---|
+| *(none)* | Contents: read | Clone, fetch, private Go/npm module downloads |
+| `--write` | Contents: write | Push, create branches and tags |
+| `--pull-requests` | Pull requests: write (includes read) | PR comments, reviews, listing PR files |
+| `--issues` | Issues: write (includes read) | Issue comments and edits |
+
+`--write` only raises Contents; it does not grant Pull requests or Issues. `--pull-requests` and `--issues` do not raise Contents above read.
+
+The GitHub App must already hold every permission you request (App settings → *Permissions & events*), and an org owner must accept permission changes on the installation. Otherwise GitHub rejects the token request with HTTP 422, and `git-app` exits with code `3`. After minting, `git-app` also verifies that each requested permission was granted and fails if one is missing.
+
+Calling the GitHub API with a token that lacks a permission returns HTTP 403 `Resource not accessible by integration`.
+
+The extra permission flags apply to `token` and `session` only. `clone`, `fetch`, `pull`, `push` and `ls-remote` mint Contents-only tokens, unless they run inside a `session` and reuse its token.
 
 ### Configuration Inspection (`config`)
 

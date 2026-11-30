@@ -5,8 +5,8 @@ REPO="Raufk/rk-cli-utils"
 LATEST_URL="https://github.com/${REPO}/releases/latest/download"
 
 # SHA-256 of the release packages. Update these with every release.
-DEB_SHA256="5fdaad20e1dc2c54609779d4cac0ea80e910f830e5e6147a22af8b75495058bd"
-RPM_SHA256="412874c3f904bc18927ab961584b8ed4547c1e9a604a939f98cf334f66e4cc07"
+DEB_SHA256="248c349593ac34aa0ce7fd819bb7fa87d486a9c913e742ade454218077272abb"
+RPM_SHA256="7f18140b384a98dee1aac406ed3d1607d85e2adcf9bf812c4c4e1ea39ac47f23"
 
 # Determine privilege escalation (root vs sudo)
 SUDO=""
