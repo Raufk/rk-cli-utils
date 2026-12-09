@@ -2179,6 +2179,7 @@ EOF
     local remote="origin" repo_url="" destination="" perm="read" target="" n i
     local clone_recurse=0 clone_sm_shallow=0 clone_sm_remote=0 clone_no_wt=0 clone_sm_quiet=0
     local -a clone_sm_opts=() clone_sm_paths=() sm_pathspecs=()
+    local -a fetch_all_remotes=() fetch_all_args=()
     local -a refspecs=()
     local -a session_cmd=()
     _GHA_CMD=()
@@ -2245,7 +2246,22 @@ EOF
                 # For fetch --all across multiple remotes, mint an installation-wide token
                 _GHA_REPO_OWNER=""
                 _GHA_REPO_NAME=""
-                _GHA_CMD=(-C "$repo_dir" "$action" ${_GHA_OPTS[@]+"${_GHA_OPTS[@]}"})
+                # Only the remotes on GH_HOST are fetched (the others are skipped
+                # with a warning), by name. git refuses "--all <names>" (it reads
+                # the names as refspecs), so --all becomes --multiple <names>.
+                local name o
+                while IFS= read -r name; do
+                    if [[ -n "$name" ]]; then fetch_all_remotes+=("$name"); fi
+                done < <(_gha_managed_remotes "$repo_dir")
+                [[ ${#fetch_all_remotes[@]} -gt 0 ]] ||
+                    _gha_fail 2 "No remotes on $GH_HOST to fetch from." \
+                        "Add a remote on $GH_HOST, or fetch other remotes with 'git fetch <remote>'."
+                fetch_all_args=(fetch)
+                for o in ${_GHA_OPTS[@]+"${_GHA_OPTS[@]}"}; do
+                    [[ "$o" == "--all" ]] || fetch_all_args+=("$o")
+                done
+                fetch_all_args+=(--multiple "${fetch_all_remotes[@]}")
+                _GHA_CMD=(-C "$repo_dir" "${fetch_all_args[@]}")
             else
                 remote="${_GHA_POS[0]:-origin}"
                 for ((i = 1; i < n; i++)); do refspecs+=("${_GHA_POS[i]}"); done
@@ -2541,34 +2557,19 @@ EOF
                 _gha_log info "Fetching from remote $remote"
                 _gha_git_remote "$repo_dir" "$remote" "${_GHA_CMD[@]}"
             else
-                # fetch --all: fetch only the remotes on GH_HOST (option 3).
-                local -a managed=()
-                while IFS= read -r name; do
-                    [[ -n "$name" ]] && managed+=("$name")
-                done < <(_gha_managed_remotes "$repo_dir")
-                [[ ${#managed[@]} -gt 0 ]] ||
-                    _gha_fail 2 "No remotes on $GH_HOST to fetch from." \
-                        "Add a remote on $GH_HOST, or fetch other remotes with 'git fetch <remote>'."
-                _gha_log info "Fetching from remotes on $GH_HOST: ${managed[*]}"
+                # fetch --all: only the remotes on GH_HOST (worked out while parsing).
+                _gha_log info "Fetching from remotes on $GH_HOST: ${fetch_all_remotes[*]}"
                 # Pin each managed remote to its clean HTTPS URL (no embedded
                 # token, no SSH rewrite); see _gha_remote_cfg.
                 local saved_owner="$_GHA_REPO_OWNER" saved_name="$_GHA_REPO_NAME" saved_url="$_GHA_NORMALIZED_URL"
                 _GHA_RCFG_K=(); _GHA_RCFG_V=()
-                for name in "${managed[@]}"; do
+                for name in "${fetch_all_remotes[@]}"; do
                     _gha_parse_repo_url "$(git -C "$repo_dir" remote get-url "$name")"
                     _gha_remote_cfg "$repo_dir" "$name" "$_GHA_NORMALIZED_URL"
                 done
                 _GHA_REPO_OWNER="$saved_owner"; _GHA_REPO_NAME="$saved_name"; _GHA_NORMALIZED_URL="$saved_url"
                 _gha_rcfg_to_env
-                # Fetch the managed remotes by name, not --all, so skipped remotes are
-                # never contacted. git refuses "--all <names>" (it reads the names as
-                # refspecs), so drop --all and use --multiple <names>.
-                local -a fopts=()
-                local o
-                for o in ${_GHA_OPTS[@]+"${_GHA_OPTS[@]}"}; do
-                    [[ "$o" == "--all" ]] || fopts+=("$o")
-                done
-                _gha_git_env "$repo_dir" fetch ${fopts[@]+"${fopts[@]}"} --multiple "${managed[@]}"
+                _gha_git_env "$repo_dir" "${fetch_all_args[@]}"
             fi
             ;;
         pull)

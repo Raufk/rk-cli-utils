@@ -758,6 +758,14 @@ test_assert "fetch --all: remotes on GH_HOST fetched over HTTPS, other hosts nev
     grep -q "Skipping remote .other." "$CORE/all.err" && ! grep -q "other.example.com" "$SM_TRANSPORT_LOG" &&
     grep -q "repo=org/subc.git" "$SM_TRANSPORT_LOG" && [ ! -s "$SM_SSH_LOG" ] && git rev-parse -q --verify gh2/main >/dev/null &&
     [ "$(sm_mint_field 1 .repositories)" = "null" ]'
+test_assert "fetch --all --dry-run prints the real command (--multiple <GH_HOST remotes>)" bash -c '
+    cd "$CORE/c2" && out="$(rk git-app --dry-run fetch --all --prune 2>&1)" &&
+    printf "%s" "$out" | grep -q "Would run: git -c credential.helper= -C .* fetch --prune --multiple gh2 origin\$" &&
+    printf "%s" "$out" | grep -q "Skipping remote .other." && ! printf "%s" "$out" | grep -q "fetch --all"'
+test_assert "fetch --all with no remote on GH_HOST fails (exit 2), also in a dry run" bash -c '
+    d="$CORE/only-other"; git init -q "$d" && git -C "$d" remote add other https://other.example.com/org/x.git &&
+    cd "$d" && rk git-app --dry-run fetch --all 2>"$CORE/noremote.err"; rc=$?
+    [ $rc -eq 2 ] && grep -q "No remotes on https://github.ibm.com to fetch from" "$CORE/noremote.err"'
 test_assert "ls-remote lists the remote refs" bash -c 'sm_app --quiet ls-remote https://github.ibm.com/org/subb.git | grep -q "refs/heads/main"'
 sm_reset_logs
 test_assert "token prints only the token and does not revoke it" bash -c '
