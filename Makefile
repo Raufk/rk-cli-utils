@@ -1,6 +1,6 @@
 # =========== Config ===========
 NAME := rk-cli-utils
-VERSION := 1.1
+VERSION := 1.2.0
 RELEASE := 1
 
 BUILD_DIR := build
