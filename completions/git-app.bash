@@ -1,7 +1,7 @@
 # bash completion for rk / git-app (rk-cli-utils)
 # Works with bash 3.2+ and does not require the bash-completion package.
 
-_gha_actions="clone add commit fetch pull push check session token revoke config help version"
+_gha_actions="clone add commit fetch pull push ls-remote submodule check session token revoke config help version"
 _gha_global_opts="--profile --config --dry-run --verbose --quiet --help --version"
 
 _gha_profiles() {
@@ -107,9 +107,20 @@ _gha_complete_words() {
             elif [[ "$prev" == --repo ]]; then
                 COMPREPLY=($(compgen -W "$(_gha_remotes)" -- "$cur"))
             fi ;;
+        submodule)
+            if [[ "$positional" -eq 0 && "$cur" != -* ]]; then
+                COMPREPLY=($(compgen -W "update init status sync summary foreach deinit absorbgitdirs set-url set-branch add" -- "$cur"))
+            elif [[ "$cur" == -* ]]; then
+                COMPREPLY=($(compgen -W "--init --recursive --remote --no-fetch --force --checkout --merge --rebase --depth --jobs --filter --reference --recommend-shallow --no-recommend-shallow --single-branch --no-single-branch --quiet --progress" -- "$cur"))
+            else
+                COMPREPLY=($(compgen -d -- "$cur"))
+            fi ;;
         config)
-            if [[ "$positional" -eq 0 ]]; then
-                COMPREPLY=($(compgen -W "show init profiles" -- "$cur"))
+            # git-app's own config (show/init/profiles) or a 'git config' pass-through
+            if [[ "$cur" == -* ]]; then
+                COMPREPLY=($(compgen -W "--global --local --system --worktree --file --get --get-all --get-regexp --unset --unset-all --add --replace-all --list --show-origin --type" -- "$cur"))
+            elif [[ "$positional" -eq 0 ]]; then
+                COMPREPLY=($(compgen -W "show init profiles get set list unset" -- "$cur"))
             fi ;;
     esac
     return 0

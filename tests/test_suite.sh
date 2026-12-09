@@ -20,6 +20,17 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 TMP_TEST_DIR="$(mktemp -d)"
 trap 'rm -rf "$TMP_TEST_DIR"' EXIT
 
+# Isolate from this machine's git and git-app configuration: git-app now also
+# reads git config (git-app.*, user.name/user.email), and global hooks or
+# identities would change the results.
+export HOME="$TMP_TEST_DIR/isolated-home"
+mkdir -p "$HOME"
+export XDG_CONFIG_HOME="$HOME/.config"
+export GIT_CONFIG_NOSYSTEM=1
+unset GIT_USER_NAME GIT_USER_EMAIL GIT_APP_PROFILE GIT_APP_CONFIG GIT_APP_LOG_LEVEL GIT_APP_LOG_FILE \
+    GH_APP_ID GH_APP_INSTALLATION_ID GH_APP_PRIVATE_KEY GH_HOST GH_API_URL GH_APP_TOKEN \
+    GIT_APP_SESSION_TOKEN 2>/dev/null || true
+
 # Generate mock RSA private key
 KEY_FILE="$TMP_TEST_DIR/test_rsa.pem"
 openssl genrsa -out "$KEY_FILE" 2048 2>/dev/null
@@ -88,7 +99,7 @@ test_assert "git-app clone --dry-run (SSH git@)" rk git-app --dry-run clone git@
 test_assert "git-app fetch --dry-run" bash -c "cd '$REPO_DIR' && git remote add origin https://github.ibm.com/org/repo.git 2>/dev/null || true; rk git-app --dry-run fetch --prune origin"
 test_assert "git-app fetch --all --dry-run" bash -c "cd '$REPO_DIR' && rk git-app --dry-run fetch --all"
 test_assert "git-app pull --dry-run" bash -c "cd '$REPO_DIR' && rk git-app --dry-run pull --rebase origin feature-test"
-test_assert "git-app push rejected without identity" bash -c "cd '$REPO_DIR' && env -u GIT_USER_NAME -u GIT_USER_EMAIL rk git-app --dry-run push -u origin feature-test 2>/dev/null; [ \$? -eq 2 ]"
+test_assert "git-app push rejected without identity (none in env, files or git config)" bash -c "cd '$REPO_DIR' && git config --local --unset-all user.name; git config --local --unset-all user.email; env -u GIT_USER_NAME -u GIT_USER_EMAIL rk git-app --dry-run push -u origin feature-test 2>/dev/null; [ \$? -eq 2 ]"
 test_assert "git-app push --dry-run" bash -c "cd '$REPO_DIR' && GIT_USER_NAME='Bot' GIT_USER_EMAIL='bot@ibm.com' rk git-app --dry-run push -u origin feature-test"
 test_assert "git-app push --tags --dry-run" bash -c "cd '$REPO_DIR' && GIT_USER_NAME='Bot' GIT_USER_EMAIL='bot@ibm.com' rk git-app --dry-run push --tags origin"
 test_assert "git-app ls-remote --dry-run" rk git-app --dry-run ls-remote https://github.ibm.com/org/repo.git
@@ -116,7 +127,15 @@ case "\$1" in
 esac
 EOF
 chmod +x "$MOCK_BIN/get_env"
-test_assert "git-app with dynamic get_env in PATH" env -i PATH="$MOCK_BIN:$ROOT_DIR/bin:$ROOT_DIR/wrappers:$PATH" HOME="$TMP_TEST_DIR" SCRIPT_DIR="$ROOT_DIR/lib" rk git-app --dry-run check https://github.ibm.com/org/repo.git
+# git-app does not call get_env itself: in SPS the pipeline runs
+# eval "$(git-app sps init)" once, which exports the settings from get_secret/get_env.
+test_assert "git-app with settings from get_env via eval \"\$(git-app sps init)\"" \
+    env -i PATH="$MOCK_BIN:$ROOT_DIR/bin:$ROOT_DIR/wrappers:$PATH" HOME="$TMP_TEST_DIR" SCRIPT_DIR="$ROOT_DIR/lib" \
+    bash -c 'set -e; eval "$(rk git-app sps init)"; [ "$GH_APP_ID" = 1234 ] && [ "$GH_HOST" = https://github.ibm.com ] &&
+        rk git-app --dry-run check https://github.ibm.com/org/repo.git'
+test_assert "without eval \"\$(git-app sps init)\" the get_env settings are not used (exit 2)" \
+    env -i PATH="$MOCK_BIN:$ROOT_DIR/bin:$ROOT_DIR/wrappers:$PATH" HOME="$TMP_TEST_DIR" SCRIPT_DIR="$ROOT_DIR/lib" \
+    bash -c 'rk git-app --dry-run check https://github.ibm.com/org/repo.git 2>/dev/null; [ $? -eq 2 ]'
 
 # 10. Security denial check
 test_assert "git-app rejects dangerous --upload-pack option" bash -c "! rk git-app --dry-run clone --upload-pack /bad/exec https://github.ibm.com/org/repo.git 2>/dev/null"
@@ -190,6 +209,359 @@ ru_uses_https() {
 test_assert "push uses HTTPS despite global SSH rewrite" ru_uses_https push
 test_assert "fetch uses HTTPS despite global SSH rewrite" ru_uses_https fetch
 test_assert "ls-remote/clone URL uses HTTPS despite global SSH rewrite" ru_uses_https ls-remote
+
+# 13. Submodules, end to end without network.
+#   - fake curl answers the GitHub API (mint, validate, revoke) and logs requests
+#   - a stub git-remote-https (in a copy of git's exec path) asks git-app's
+#     askpass for credentials, logs what it got, and serves local bare repos
+#   - the fake HOME rewrites https -> ssh globally and SSH is stubbed to fail,
+#     so any fallback to SSH is caught
+SM="$TMP_TEST_DIR/sm"
+export SM_BARE="$SM/bare" SM_BARE_OTHER="$SM/bare-other"
+export SM_API_LOG="$SM/api.log" SM_TRANSPORT_LOG="$SM/transport.log" SM_SSH_LOG="$SM/ssh.log"
+export SM_FAKE_TOKEN="ghs_FAKEtoken0123456789abcdefghijklmnop" SM_FAKE_MISSING=""
+mkdir -p "$SM_BARE/org" "$SM_BARE/other-org" "$SM_BARE_OTHER/org" "$SM/fakebin" "$SM/xp" "$SM/home" "$SM/work"
+git config --file "$SM/home/.gitconfig" url."git@github.ibm.com:".insteadOf "https://github.ibm.com/"
+
+cat > "$SM/fakebin/curl" <<'CURL_EOF'
+#!/usr/bin/env bash
+# Fake curl for the GitHub API. The bearer arrives on stdin (--config -).
+cat >/dev/null
+method=GET url="" data="" out="" wo="" hdr=""
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --request) method="$2"; shift 2 ;;
+        --data) data="$2"; shift 2 ;;
+        --output) out="$2"; shift 2 ;;
+        --write-out) wo="$2"; shift 2 ;;
+        --dump-header) hdr="$2"; shift 2 ;;
+        --header | --connect-timeout | --max-time | --proto | --config) shift 2 ;;
+        -*) shift ;;
+        *) url="$1"; shift ;;
+    esac
+done
+path="${url#*/api/v3}"
+code=200 body='{}'
+missing() { case " $SM_FAKE_MISSING " in *" $1 "*) return 0 ;; esac; return 1; }
+case "$method $path" in
+    "GET /app") body='{"slug":"fake-app"}' ;;
+    "GET /app/installations/"*) body='{"id":5678,"account":{"login":"org"}}' ;;
+    "GET /repos/"*/installation)
+        r="${path%/installation}"; r="${r##*/}"
+        if missing "$r"; then code=404; body='{"message":"Not Found"}'; else body='{"id":5678}'; fi ;;
+    "POST /app/installations/5678/access_tokens")
+        echo "MINT $(printf "%s" "$data" | jq -c .)" >> "$SM_API_LOG"
+        for r in $(printf '%s' "$data" | jq -r '.repositories[]?'); do if missing "$r"; then code=422; fi; done
+        if [ "$code" = 422 ]; then
+            body='{"message":"There is at least one repository that does not exist or is not accessible to the parent installation."}'
+        else
+            code=201
+            body="$(jq -cn --arg t "$SM_FAKE_TOKEN" --argjson d "$data" '{token: $t, expires_at: "2099-01-01T00:00:00Z", permissions: {contents: $d.permissions.contents}}')"
+        fi ;;
+    "GET /repos/"*)
+        r="${path##*/}"
+        if missing "$r"; then code=404; body='{"message":"Not Found"}'; else body='{"archived":false,"permissions":{"push":true}}'; fi ;;
+    "DELETE /installation/token") echo "REVOKE" >> "$SM_API_LOG"; code=204; body='' ;;
+    *) code=404; body='{"message":"unexpected request"}' ;;
+esac
+if [ -n "$hdr" ]; then : > "$hdr"; fi
+wo="${wo//%\{http_code\}/$code}"
+if [ -n "$out" ]; then printf '%s' "$wo"; else printf '%s%s' "$body" "$wo"; fi
+CURL_EOF
+chmod +x "$SM/fakebin/curl"
+
+REAL_EXEC_PATH="$(git --exec-path)"
+for f in "$REAL_EXEC_PATH"/*; do ln -s "$f" "$SM/xp/"; done
+rm -f "$SM/xp/git-remote-https"
+cat > "$SM/xp/git-remote-https" <<'HTTPS_EOF'
+#!/bin/sh
+# Stub HTTPS transport: get credentials the way git does, log them, serve a local repo.
+url="$2"
+rest="${url#https://}"; rest="${rest#*@}"; host="${rest%%/*}"; path="${rest#*/}"; path="${path%.git}.git"
+user="" pass=""
+if [ -n "${GIT_ASKPASS:-}" ]; then
+    user="$("$GIT_ASKPASS" "Username for 'https://$host': " 2>/dev/null)"
+    pass="$("$GIT_ASKPASS" "Password for 'https://x-access-token@$host': " 2>/dev/null)"
+fi
+echo "host=$host repo=$path url=$url user=$user pass=$pass env=${GH_APP_TOKEN:+GH_APP_TOKEN}${GIT_APP_SESSION_TOKEN:+SESSION}" >> "$SM_TRANSPORT_LOG"
+case "$host" in
+    github.ibm.com)
+        [ "$pass" = "$SM_FAKE_TOKEN" ] || { echo "fatal: Authentication failed for '$url'" >&2; exit 128; }
+        root="$SM_BARE" ;;
+    *) root="$SM_BARE_OTHER" ;;
+esac
+[ -d "$root/$path" ] || { echo "fatal: repository '$url' not found" >&2; exit 128; }
+exec git remote-ext "$1" "git %s $root/$path"
+HTTPS_EOF
+chmod +x "$SM/xp/git-remote-https"
+
+# Content repositories (bare) and a superproject with four submodules:
+#   libs/ssh   git@github.ibm.com:org/suba.git   (suba has nested libs/deep, git@ URL)
+#   libs/https https://github.ibm.com/org/subb.git
+#   libs/rel   ../subc.git                        (relative to the superproject's origin)
+#   libs/other https://other.example.com/org/x.git (another host: never gets the token)
+sm_make_repo() { # <bare-path> <file>
+    local w
+    w="$SM/work/$(basename "$1" .git)"
+    git init -q -b main "$w"
+    echo "$2" > "$w/$2"
+    git -C "$w" add "$2"
+    git -C "$w" -c user.name=t -c user.email=t@example.com commit -q --no-verify -m "$2"
+    git init -q --bare -b main "$1"
+    git -C "$w" push -q "$1" main 2>/dev/null
+}
+sm_gitlink() { # <work-dir> <path> <bare-repo>
+    git -C "$1" update-index --add --cacheinfo "160000,$(git --git-dir="$3" rev-parse main),$2"
+}
+sm_make_repo "$SM_BARE/org/deep.git" deep.txt
+sm_make_repo "$SM_BARE/org/subb.git" subb.txt
+sm_make_repo "$SM_BARE/org/subc.git" subc.txt
+sm_make_repo "$SM_BARE_OTHER/org/x.git" x.txt
+sm_make_repo "$SM_BARE/org/suba.git" suba.txt
+printf '[submodule "deep"]\n\tpath = libs/deep\n\turl = git@github.ibm.com:org/deep.git\n' > "$SM/work/suba/.gitmodules"
+git -C "$SM/work/suba" add .gitmodules
+sm_gitlink "$SM/work/suba" libs/deep "$SM_BARE/org/deep.git"
+git -C "$SM/work/suba" -c user.name=t -c user.email=t@example.com commit -q --no-verify -m nested
+git -C "$SM/work/suba" push -q "$SM_BARE/org/suba.git" main 2>/dev/null
+sm_make_repo "$SM_BARE/org/super.git" super.txt
+cat > "$SM/work/super/.gitmodules" <<'GM_EOF'
+[submodule "ssh"]
+	path = libs/ssh
+	url = git@github.ibm.com:org/suba.git
+[submodule "https"]
+	path = libs/https
+	url = https://github.ibm.com/org/subb.git
+[submodule "rel"]
+	path = libs/rel
+	url = ../subc.git
+[submodule "other"]
+	path = libs/other
+	url = https://other.example.com/org/x.git
+GM_EOF
+git -C "$SM/work/super" add .gitmodules
+sm_gitlink "$SM/work/super" libs/ssh "$SM_BARE/org/suba.git"
+sm_gitlink "$SM/work/super" libs/https "$SM_BARE/org/subb.git"
+sm_gitlink "$SM/work/super" libs/rel "$SM_BARE/org/subc.git"
+sm_gitlink "$SM/work/super" libs/other "$SM_BARE_OTHER/org/x.git"
+git -C "$SM/work/super" -c user.name=t -c user.email=t@example.com commit -q --no-verify -m submodules
+git -C "$SM/work/super" push -q "$SM_BARE/org/super.git" main 2>/dev/null
+
+# git-app with the fake API, stub transport, https->ssh global rewrite, SSH trap.
+sm_app() {
+    HOME="$SM/home" PATH="$SM/fakebin:$PATH" GIT_EXEC_PATH="$SM/xp" \
+        GIT_SSH_COMMAND="echo SSH \"\$@\" >> '$SM_SSH_LOG'; exit 1" \
+        rk git-app "$@"
+}
+export SM
+export -f sm_app
+sm_reset_logs() { : > "$SM_API_LOG"; : > "$SM_TRANSPORT_LOG"; : > "$SM_SSH_LOG"; }
+# A plain clone of the superproject whose origin is the SSH form (relative URLs resolve against it).
+sm_superproject() { # <dir>
+    git clone -q "$SM_BARE/org/super.git" "$1" 2>/dev/null
+    git -C "$1" remote set-url origin "git@github.ibm.com:org/super.git"
+}
+sm_mints() { grep -c '^MINT' "$SM_API_LOG" || true; }
+
+# 13a. clone --recurse-submodules: clone first, then authenticated update, level by level
+sm_reset_logs
+test_assert "clone --recurse-submodules succeeds" sm_app --quiet clone --recurse-submodules https://github.ibm.com/org/super.git "$SM/c1"
+test_assert "clone --recurse-submodules checks out git@, https, relative and other-host submodules" bash -c "
+    [ -f '$SM/c1/libs/ssh/suba.txt' ] && [ -f '$SM/c1/libs/https/subb.txt' ] &&
+    [ -f '$SM/c1/libs/rel/subc.txt' ] && [ -f '$SM/c1/libs/other/x.txt' ]"
+test_assert "clone --recurse-submodules checks out the nested git@ submodule" [ -f "$SM/c1/libs/ssh/libs/deep/deep.txt" ]
+test_assert "submodules use HTTPS, never SSH (despite global https->ssh rewrite)" bash -c "[ ! -s '$SM_SSH_LOG' ]"
+test_assert "askpass answers with the token for every GH_HOST submodule" bash -c "
+    n=\$(grep -c 'host=github.ibm.com' '$SM_TRANSPORT_LOG'); [ \"\$n\" -ge 5 ] &&
+    ! grep 'host=github.ibm.com' '$SM_TRANSPORT_LOG' | grep -v 'pass=$SM_FAKE_TOKEN'"
+test_assert "other-host submodule never receives the token (askpass or env)" bash -c "
+    grep 'host=other.example.com' '$SM_TRANSPORT_LOG' | grep -q 'pass= env=\$' &&
+    ! grep 'host=other.example.com' '$SM_TRANSPORT_LOG' | grep -q '$SM_FAKE_TOKEN'"
+test_assert "ONE token for all first-level submodule repos, one more for the nested level" bash -c "
+    grep '^MINT' '$SM_API_LOG' | sed -n 2p | sed 's/^MINT //' | jq -e '(.repositories | sort) == [\"suba\",\"subb\",\"subc\"]' >/dev/null &&
+    grep '^MINT' '$SM_API_LOG' | sed -n 3p | sed 's/^MINT //' | jq -e '.repositories == [\"deep\"]' >/dev/null &&
+    [ \"\$(grep -c '^MINT' '$SM_API_LOG')\" -eq 3 ]"
+test_assert "every minted token is revoked" bash -c "[ \"\$(grep -c '^REVOKE' '$SM_API_LOG')\" -eq 3 ]"
+test_assert "no rewritten URL or token is stored in any git config" bash -c "
+    [ \"\$(git -C '$SM/c1' config --get submodule.ssh.url)\" = 'git@github.ibm.com:org/suba.git' ] &&
+    ! grep -rqE 'x-access-token|$SM_FAKE_TOKEN|insteadOf' '$SM/c1/.git/config' '$SM/c1/.git/modules' '$SM/c1/.gitmodules'"
+
+# 13b. submodule update --init in an existing superproject (git@ origin, relative URL)
+sm_superproject "$SM/s1"
+sm_reset_logs
+test_assert "submodule update --init (git@, https, relative, other host)" bash -c "cd '$SM/s1' && sm_app --quiet submodule update --init"
+test_assert "submodule update --init checked out all four, not the nested one" bash -c "
+    [ -f '$SM/s1/libs/ssh/suba.txt' ] && [ -f '$SM/s1/libs/https/subb.txt' ] &&
+    [ -f '$SM/s1/libs/rel/subc.txt' ] && [ -f '$SM/s1/libs/other/x.txt' ] && [ ! -e '$SM/s1/libs/ssh/libs/deep/deep.txt' ]"
+test_assert "relative URL resolved against the git@ origin to org/subc over HTTPS" bash -c "
+    grep -q 'host=github.ibm.com repo=org/subc.git url=https://github.ibm.com/org/subc.git' '$SM_TRANSPORT_LOG' && [ ! -s '$SM_SSH_LOG' ]"
+test_assert "submodule update mints exactly one token" bash -c "[ \"\$(grep -c '^MINT' '$SM_API_LOG')\" -eq 1 ]"
+test_assert "submodule update --init records the .gitmodules URL only (as git does)" bash -c "
+    [ \"\$(git -C '$SM/s1' config --get submodule.ssh.url)\" = 'git@github.ibm.com:org/suba.git' ] &&
+    [ \"\$(git -C '$SM/s1/libs/ssh' remote get-url origin)\" = 'https://github.ibm.com/org/suba.git' ] &&
+    ! grep -qE 'x-access-token|$SM_FAKE_TOKEN' '$SM/s1/.git/config'"
+
+# 13c. already cloned submodule whose origin embeds an old token: git-app fetches it itself
+git -C "$SM/s1/libs/https" remote set-url origin "https://x-access-token:OLD_TOKEN@github.ibm.com/org/subb.git"
+echo more > "$SM/work/subb/more.txt"
+git -C "$SM/work/subb" add more.txt
+git -C "$SM/work/subb" -c user.name=t -c user.email=t@example.com commit -q --no-verify -m more
+git -C "$SM/work/subb" push -q "$SM_BARE/org/subb.git" main 2>/dev/null
+sm_reset_logs
+test_assert "submodule update --remote <path> fetches with the App token, not the stored one" bash -c "
+    cd '$SM/s1' && sm_app --quiet submodule update --remote libs/https &&
+    [ -f '$SM/s1/libs/https/more.txt' ] &&
+    grep -q 'url=https://github.ibm.com/org/subb.git user=x-access-token pass=$SM_FAKE_TOKEN' '$SM_TRANSPORT_LOG' &&
+    ! grep -q OLD_TOKEN '$SM_TRANSPORT_LOG' &&
+    [ \"\$(grep '^MINT' '$SM_API_LOG' | sed 's/^MINT //' | jq -c .repositories)\" = '[\"subb\"]' ]"
+
+# 13c2. inside an --all-repos session the session token is reused (no new mint)
+sm_superproject "$SM/s6"
+sm_reset_logs
+test_assert "submodule update inside a session reuses the session token" bash -c "
+    cd '$SM/s6' && sm_app --quiet session --all-repos -- rk git-app --quiet submodule update --init &&
+    [ -f '$SM/s6/libs/rel/subc.txt' ] && [ \"\$(grep -c '^MINT' '$SM_API_LOG')\" -eq 1 ] &&
+    [ \"\$(grep '^MINT' '$SM_API_LOG' | sed 's/^MINT //' | jq -c '.repositories // \"all\"')\" = '\"all\"' ] &&
+    [ \"\$(grep -c '^REVOKE' '$SM_API_LOG')\" -eq 1 ]"
+
+# 13d. pathspecs relative to the current directory
+sm_superproject "$SM/s2"
+test_assert "submodule update --init ./https from a subdirectory updates only that one" bash -c "
+    mkdir -p '$SM/s2/libs' && cd '$SM/s2/libs' && sm_app --quiet submodule update --init ./https &&
+    [ -f '$SM/s2/libs/https/subb.txt' ] && [ ! -e '$SM/s2/libs/ssh/suba.txt' ]"
+test_assert "submodule update with an unknown path fails with exit 2" bash -c "
+    cd '$SM/s2' && sm_app submodule update --init no/such/path 2>/dev/null; [ \$? -eq 2 ]"
+
+# 13e. a submodule repository missing from the installation is reported by name
+sm_superproject "$SM/s3"
+test_assert "missing submodule repository is named in the error (exit 3)" bash -c "
+    cd '$SM/s3' && SM_FAKE_MISSING=subc sm_app submodule update --init 2>'$SM/missing.err'; rc=\$?
+    [ \$rc -eq 3 ] && grep -q 'org/subc (submodule libs/rel) is not accessible' '$SM/missing.err' && [ ! -e '$SM/s3/libs/https/subb.txt' ]"
+
+# 13f. --dry-run: repositories and exact command, no network, nothing written
+sm_superproject "$SM/s4"
+sm_reset_logs
+test_assert "submodule --dry-run lists the repos and the exact git command" bash -c "
+    cd '$SM/s4' && sm_app --dry-run submodule update --init --recursive 2>'$SM/dry.err' &&
+    grep -q 'Would mint ONE token (contents: read) for 3 repositories of org on https://github.ibm.com: subb, subc, suba' '$SM/dry.err' &&
+    grep -q 'submodule.ssh.url=https://github.ibm.com/org/suba.git' '$SM/dry.err' &&
+    grep -q 'submodule.rel.url=https://github.ibm.com/org/subc.git' '$SM/dry.err' &&
+    grep -q 'Would run without the App token: git -C .* submodule update --init -- libs/other' '$SM/dry.err'"
+test_assert "submodule --dry-run makes no API or transport calls and writes no config" bash -c "
+    [ ! -s '$SM_API_LOG' ] && [ ! -s '$SM_TRANSPORT_LOG' ] && ! git -C '$SM/s4' config --get-regexp '^submodule\\.' >/dev/null"
+test_assert "clone --recurse-submodules --dry-run describes the submodule step" bash -c "
+    rk git-app --dry-run clone --recurse-submodules https://github.ibm.com/org/super.git 2>&1 | grep -q 'git-app submodule update --init --recursive' &&
+    ! rk git-app --dry-run clone --recurse-submodules https://github.ibm.com/org/super.git 2>&1 | grep -q 'clone .*--recurse-submodules'"
+
+# 13g. submodules of different owners cannot share one token
+sm_superproject "$SM/s5"
+git -C "$SM/s5" config --file .gitmodules submodule.https.url https://github.ibm.com/other-org/subb.git
+test_assert "submodules of different owners fail with a clear message" bash -c "
+    cd '$SM/s5' && rk git-app --dry-run submodule update --init 2>&1 | grep -q 'belong to different owners'"
+
+# 13h. local submodule subcommands are plain git (no configuration, no token)
+test_assert "submodule status passes through without git-app configuration" bash -c "
+    cd '$SM/s1' && env -u GH_APP_ID -u GH_HOST -u GH_APP_PRIVATE_KEY rk git-app submodule status | grep -q 'libs/https'"
+test_assert "submodule sync passes through" bash -c "cd '$SM/s1' && env -u GH_APP_ID rk git-app submodule --quiet sync"
+
+# 14. git config pass-through via git-app config
+CFG_HOME="$TMP_TEST_DIR/cfg_home"
+mkdir -p "$CFG_HOME"
+test_assert "config --global sets a git option" bash -c "
+    HOME='$CFG_HOME' rk git-app config --global advice.detachedHead false &&
+    [ \"\$(HOME='$CFG_HOME' git config --global --get advice.detachedHead)\" = false ]"
+test_assert "config --local user.name sets a repository option" bash -c "
+    cd '$REPO_DIR' && rk git-app config --local user.name 'Local Name' && [ \"\$(git config --local user.name)\" = 'Local Name' ]"
+test_assert "config --get reads a git option" bash -c "
+    cd '$REPO_DIR' && [ \"\$(rk git-app config --get remote.origin.url)\" = 'https://github.ibm.com/org/repo.git' ]"
+test_assert "config list (subcommand form) passes through" bash -c "
+    cd '$REPO_DIR' && rk git-app config list --local | grep -q '^user.name=Local Name'"
+test_assert "config --file with a relative path is relative to the current directory" bash -c "
+    mkdir -p '$REPO_DIR/sub' && cd '$REPO_DIR/sub' && rk git-app config --file rel.cfg a.b c && [ -f '$REPO_DIR/sub/rel.cfg' ]"
+test_assert "config --get of a missing key keeps git's exit code (1)" bash -c "
+    cd '$REPO_DIR' && rk git-app config --get no.such.key; [ \$? -eq 1 ]"
+test_assert "config refuses a URL with x-access-token" bash -c "
+    cd '$REPO_DIR' && rk git-app config remote.origin.url 'https://x-access-token:abc@github.ibm.com/org/repo.git' 2>'$TMP_TEST_DIR/cfg.err'; [ \$? -eq 2 ] &&
+    grep -q \"Refusing to store a credential in git config ('remote.origin.url')\" '$TMP_TEST_DIR/cfg.err' && ! grep -q abc '$TMP_TEST_DIR/cfg.err' &&
+    [ \"\$(git config --get remote.origin.url)\" = 'https://github.ibm.com/org/repo.git' ]"
+test_assert "config refuses user:secret@ in a value (set subcommand)" bash -c "
+    cd '$REPO_DIR' && rk git-app config set remote.x.url 'https://bob:s3cret@example.com/r.git' 2>/dev/null; [ \$? -eq 2 ]"
+test_assert "config allows normal values and unset with a credential pattern (not refused)" bash -c "
+    cd '$REPO_DIR' && rk git-app config remote.y.url 'https://bob@example.com/r.git' &&
+    { rk git-app config --unset remote.y.url 'x-access-token' 2>/dev/null; [ \$? -ne 2 ]; }"
+test_assert "config --dry-run does not write" bash -c "
+    HOME='$CFG_HOME' rk git-app --dry-run config --global dry.run yes 2>/dev/null && ! HOME='$CFG_HOME' git config --global --get dry.run"
+printf '[work]\nGH_HOST=https://github.work.example.com\n' >> "$CFG_BASE/rk-cli-utils/git-app.conf"
+test_assert "config (no args) still shows git-app configuration" bash -c "XDG_CONFIG_HOME='$CFG_BASE' rk git-app config | grep -q '^Profile: '"
+test_assert "config profiles still lists git-app profiles" bash -c "XDG_CONFIG_HOME='$CFG_BASE' rk git-app config profiles | grep -qx work"
+test_assert "config init still refuses to overwrite (exit 2)" bash -c "XDG_CONFIG_HOME='$CFG_BASE' rk git-app config init 2>/dev/null; [ \$? -eq 2 ]"
+
+# 15. Pass-through runs in the current directory; identity only when needed
+mkdir -p "$REPO_DIR/src"
+echo original > "$REPO_DIR/src/f.txt"
+git -C "$REPO_DIR" add src/f.txt
+git -C "$REPO_DIR" -c user.name=t -c user.email=t@example.com commit -q --no-verify -m src
+echo changed > "$REPO_DIR/src/f.txt"
+test_assert "pass-through resolves ./paths from the current subdirectory" bash -c "
+    cd '$REPO_DIR/src' && rk git-app checkout -- ./f.txt && [ \"\$(cat f.txt)\" = original ]"
+git -C "$REPO_DIR" config --local --unset-all user.name || true
+git -C "$REPO_DIR" config --local --unset-all user.email || true
+test_assert "pass-through status does not write the commit identity" bash -c "
+    cd '$REPO_DIR' && GIT_USER_NAME=Bot GIT_USER_EMAIL=bot@ibm.com rk git-app status >/dev/null && ! git config --local --get user.name"
+test_assert "pass-through tag -a sets the commit identity" bash -c "
+    cd '$REPO_DIR' && GIT_USER_NAME=Bot GIT_USER_EMAIL=bot@ibm.com rk git-app tag -a v9 -m annotated && [ \"\$(git config --local --get user.name)\" = Bot ]"
+
+# 16. Every setting also falls back to git config (git-app.<key>, profiles as
+#     [git-app "<name>"], identity also from user.name/user.email)
+GC_HOME="$TMP_TEST_DIR/gc_home"
+mkdir -p "$GC_HOME"
+gc() { HOME="$GC_HOME" XDG_CONFIG_HOME="$GC_HOME/.config" env -u GH_APP_ID -u GH_APP_INSTALLATION_ID -u GH_HOST -u GH_APP_PRIVATE_KEY "$@"; }
+export GC_HOME
+export -f gc
+mkdir -p "$TMP_TEST_DIR/pem_home" "$TMP_TEST_DIR/empty_home"
+HOME="$GC_HOME" git config --global git-app.gh-app-id 4321
+HOME="$GC_HOME" git config --global git-app.gh-app-installation-id 5678
+HOME="$GC_HOME" git config --global git-app.gh-host https://github.ibm.com
+HOME="$GC_HOME" git config --global git-app.gh-app-private-key "$KEY_FILE"
+HOME="$GC_HOME" git config --global git-app.work.gh-host https://github.work.example.com
+test_assert "all required settings can come from git config" bash -c "
+    gc rk git-app --dry-run check https://github.ibm.com/org/repo.git"
+test_assert "config show names the git config source" bash -c "
+    gc rk git-app config show | grep '^GH_APP_ID' | grep -q '4321 .*git config git-app.gh-app-id'"
+test_assert "git config profile [git-app \"work\"] is found and applied" bash -c "
+    gc rk git-app --profile work config show | grep '^GH_HOST' | grep -q 'github.work.example.com.*git config git-app.work.gh-host'"
+test_assert "git-app config profiles lists git config profiles" bash -c "gc rk git-app config profiles | grep -qx work"
+test_assert "environment wins over git config" bash -c "
+    gc GH_APP_ID=9999 rk git-app config show | grep '^GH_APP_ID' | grep -q '9999 .*environment'"
+mkdir -p "$GC_HOME/.config/rk-cli-utils"
+printf 'GH_APP_ID=7777\n' > "$GC_HOME/.config/rk-cli-utils/git-app.conf"
+chmod 600 "$GC_HOME/.config/rk-cli-utils/git-app.conf"
+test_assert "git-app config file wins over git config" bash -c "
+    gc rk git-app config show | grep '^GH_APP_ID' | grep -q '7777 '"
+rm -f "$GC_HOME/.config/rk-cli-utils/git-app.conf"
+test_assert "missing in every place fails with exit 2 and names both places" bash -c "
+    HOME='$TMP_TEST_DIR/empty_home' env -u GH_APP_ID -u GH_HOST -u GH_APP_PRIVATE_KEY rk git-app --dry-run check https://github.ibm.com/org/repo.git 2>'$TMP_TEST_DIR/miss.err'; [ \$? -eq 2 ] &&
+    grep -q 'Missing required configuration: GH_APP_ID GH_APP_PRIVATE_KEY GH_HOST' '$TMP_TEST_DIR/miss.err' && grep -q 'git config (git-app.<key>' '$TMP_TEST_DIR/miss.err'"
+test_assert "a PEM key in git config is refused" bash -c "
+    HOME='$TMP_TEST_DIR/pem_home' git config --global git-app.gh-app-private-key \"\$(cat '$KEY_FILE')\" &&
+    HOME='$TMP_TEST_DIR/pem_home' env -u GH_APP_PRIVATE_KEY rk git-app --dry-run check https://github.ibm.com/org/repo.git 2>&1 | grep -q 'contains a private key'"
+ID_REPO="$TMP_TEST_DIR/id_repo"
+git init -q "$ID_REPO"
+echo x > "$ID_REPO/x.txt"
+git -C "$ID_REPO" add x.txt
+test_assert "commit uses git config user.name/user.email when GIT_USER_* are unset" bash -c "
+    cd '$ID_REPO' && HOME='$GC_HOME' git config --global user.name 'Global Bot' && HOME='$GC_HOME' git config --global user.email global-bot@example.com &&
+    HOME='$GC_HOME' rk git-app commit 'from git identity' && [ \"\$(git log -1 --format=%an)\" = 'Global Bot' ] && ! git config --local --get user.name"
+test_assert "git-app.git-user-name wins over user.name and is written to the repository" bash -c "
+    cd '$ID_REPO' && HOME='$GC_HOME' git config --global git-app.git-user-name 'App Bot' && HOME='$GC_HOME' git config --global git-app.git-user-email app-bot@example.com &&
+    git commit -q --allow-empty --no-verify -m tmp -c user.name=x -c user.email=x@example.com 2>/dev/null; HOME='$GC_HOME' rk git-app commit --allow-empty -m 'from git-app identity' && [ \"\$(git log -1 --format=%an)\" = 'App Bot' ] && [ \"\$(git config --local --get user.name)\" = 'App Bot' ]"
+test_assert "commit still fails when no place has an identity" bash -c "
+    cd '$ID_REPO' && git config --local --unset user.name; git config --local --unset user.email; HOME='$TMP_TEST_DIR/empty_home' rk git-app commit --allow-empty -m none 2>/dev/null; [ \$? -eq 2 ]"
+
+# 17. GIT_APP_LOG_LEVEL also quiets commands that run before configuration loads
+test_assert "GIT_APP_LOG_LEVEL=warn hides INFO on pass-through commands" bash -c "
+    cd '$REPO_DIR' && out=\$(GIT_USER_NAME=Bot GIT_USER_EMAIL=bot@ibm.com GIT_APP_LOG_LEVEL=warn rk git-app tag -a v10 -m quiet 2>&1) && [ -z \"\$out\" ]"
+test_assert "GIT_APP_LOG_LEVEL=warn hides INFO on network actions" bash -c "
+    out=\$(GIT_APP_LOG_LEVEL=warn rk git-app --dry-run check https://github.ibm.com/org/repo.git 2>&1) && ! printf '%s' \"\$out\" | grep -q INFO"
 
 echo "=========================================="
 echo "TOTAL: Passed: $PASS, Failed: $FAIL"

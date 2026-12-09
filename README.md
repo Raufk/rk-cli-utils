@@ -275,6 +275,8 @@ Commands can be invoked directly (e.g. `git-app`) or through the main CLI dispat
 | `git-app push` | Push changes safely | `git-app push --force-with-lease origin main` |
 | `git-app add` | Stage changes locally | `git-app add .` |
 | `git-app commit` | Commit with configured identity | `git-app commit -m "Release v1.2.0"` |
+| `git-app submodule update` | Update submodules with one App token | `git-app submodule update --init --recursive` |
+| `git-app config` | git-app config (`show`/`init`/`profiles`) or `git config` pass-through | `git-app config --global advice.detachedHead false` |
 | `git-app check` | Validate App, key, and install access | `git-app check` |
 | `git-app session` | Reusable token for batch workflows | `git-app session --write -- make release` |
 | `git-app token` | Mint standalone token (e.g. Docker) | `TOKEN=$(git-app token --all-repos)` |

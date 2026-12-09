@@ -44,11 +44,13 @@ _gha_action() {
         'fetch:fetch from a remote'
         'pull:pull from a remote'
         'push:push to a remote'
+        'ls-remote:list references in a remote repository'
+        'submodule:update submodules with one App token (other subcommands: plain git)'
         'check:validate configuration, App, installation and repository'
         'session:mint one token and run a command or shell with it'
         'token:mint one token and print it on stdout (not revoked, valid up to 1h)'
         'revoke:revoke a token from $GH_APP_TOKEN or stdin'
-        'config:show or initialise configuration'
+        'config:git-app configuration (show/init/profiles) or git config pass-through'
         'help:show help'
         'version:show version'
     )
@@ -93,7 +95,48 @@ _gha_action() {
         check) _arguments '1:repo URL or remote:_gha_remotes' ;;
         token) _arguments '--write[request write permission]' '--pull-requests[also request Pull requests: write]' '--issues[also request Issues: write]' '--all-repos[mint token for all installation repositories]' '--repo=[repository URL or remote]:remote:_gha_remotes' ;;
         session) _arguments '--write[request write permission]' '--pull-requests[also request Pull requests: write]' '--issues[also request Issues: write]' '--all-repos[mint token for all installation repositories]' '--repo=[repository URL or remote]:remote:_gha_remotes' ;;
-        config) _arguments '1:subcommand:(show init profiles)' ;;
+        submodule)
+            if (( CURRENT == 2 )); then
+                local -a subs
+                subs=(
+                    'update:clone/fetch submodules with one App token'
+                    'init:initialise submodules (plain git)'
+                    'status:show submodule status (plain git)'
+                    'sync:sync submodule URLs (plain git)'
+                    'summary:summarise submodule changes (plain git)'
+                    'foreach:run a command in each submodule (plain git)'
+                    'deinit:unregister submodules (plain git)'
+                    'absorbgitdirs:move git dirs into the superproject (plain git)'
+                    'set-url:change a submodule URL (plain git)'
+                    'set-branch:change a submodule branch (plain git)'
+                )
+                _describe -t subcommands 'submodule subcommand' subs
+            elif [[ "$words[2]" == update ]]; then
+                _arguments \
+                    '--init[initialise uninitialised submodules]' '--recursive[update nested submodules]' \
+                    '--remote[use the remote-tracking branch]' '(-N --no-fetch)'{-N,--no-fetch}'[do not fetch]' \
+                    '--depth=[shallow depth]:depth' '(-j --jobs)'{-j,--jobs=}'[parallel jobs]:jobs' \
+                    '--filter=[partial clone filter]:spec' '--checkout' '--merge' '--rebase' \
+                    '(-f --force)'{-f,--force}'[force checkout]' '(-q --quiet)'{-q,--quiet}'[quiet]' \
+                    '*:submodule path:_files -/'
+            else
+                _files
+            fi ;;
+        config)
+            if (( CURRENT == 2 )); then
+                local -a cfgs
+                cfgs=(
+                    'show:show git-app configuration and sources'
+                    'init:create a git-app config file template'
+                    'profiles:list git-app profiles'
+                    'get:git config get (pass-through)'
+                    'set:git config set (pass-through)'
+                    'list:git config list (pass-through)'
+                    'unset:git config unset (pass-through)'
+                )
+                _describe -t subcommands 'config' cfgs
+                compadd -- --global --local --system --file --get --get-all --unset --list --add
+            fi ;;
     esac
 }
 

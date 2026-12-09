@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # GitHub Enterprise Git operations using a GitHub App installation token.
-# Actions: clone, add, commit, fetch, pull, push, check, session, token, config
+# Actions: clone, add, commit, fetch, pull, push, ls-remote, submodule, check,
+#          session, token, revoke, config (plus plain git pass-through)
 #
 # Sourced by bin/rk, which runs with `set -euo pipefail`.
 # Compatible with bash 3.2+ (macOS) and later.
@@ -38,6 +39,21 @@ _GHA_RCFG_V=()            # ... and their values
 _GHA_CFG_ENV=()           # GIT_CONFIG_COUNT/KEY_n/VALUE_n built from them
 _GHA_KEY_FILE=""
 _GHA_PROXY=""             # proxy from git's http.<GH_HOST>.proxy (passed to curl)
+_GHA_TOKEN_REPOS=""       # lower-case "owner/repo" list _GHA_TOKEN is valid for ("*" = all)
+
+# Submodule update state (_gha_sm_update).
+_GHA_SM_OPTS=()           # git submodule update options passed through (no --recursive)
+_GHA_SM_INIT=0            # 1 = --init
+_GHA_SM_RECURSIVE=0       # 1 = --recursive (git-app walks the levels itself)
+_GHA_SM_REMOTE=0          # 1 = --remote
+_GHA_SM_NOFETCH=0         # 1 = -N/--no-fetch given by the user
+_GHA_SM_DEPTH=""          # --depth value, also used for git-app's own fetches
+_GHA_SM_QUIET=0           # 1 = -q/--quiet
+_GHA_SM_GH_NAMES=()       # submodules on GH_HOST: name, path, clean URL, owner/repo
+_GHA_SM_GH_PATHS=()
+_GHA_SM_GH_URLS=()
+_GHA_SM_GH_REPOS=()
+_GHA_SM_OTHER_PATHS=()    # submodules on other hosts (no token)
 
 # Parsed config entries, in file/precedence order (parallel arrays).
 _GHA_CFG_N=0
@@ -69,6 +85,11 @@ Actions:
     pull  [git-pull options]  [remote] [refspec...]
     push  [git-push options]  [remote] [refspec...]
     ls-remote [remote | repo-url]     List references in a remote repository
+    submodule update [--init] [--recursive] [--remote] [git options] [--] [<path>...]
+                                      Clone/fetch submodules on GH_HOST with ONE
+                                      token for all their repositories. Other
+                                      hosts use your own git credentials.
+    submodule <init|status|sync|...>  Plain 'git submodule', no token
     check [repo-url | remote]         Validate configuration, App, installation
                                       and (optionally) repository access
     session [--write] [--pull-requests] [--issues] [--all-repos | --repo <url|remote>] [-- command [args...]]
@@ -86,6 +107,14 @@ Actions:
     config [show]                     Show effective configuration and sources
     config init                       Create a config file template
     config profiles                   List profile names
+    config <git config args>          Any other arguments run 'git config' in the
+                                      current directory, e.g.
+                                          git-app config --global advice.detachedHead false
+                                      Values with credentials (user:secret@,
+                                      x-access-token, gh*_ tokens) are refused.
+    <other git command> [args]        e.g. status, checkout, switch, log: run as
+                                      'git <command>' in the current directory,
+                                      without a token
     help | version
 
 Global options (before the action):
@@ -110,6 +139,8 @@ token to another server or run external programs (--repo, --upload-pack,
 --receive-pack, --exec, and clone -c/--config for credential/url/hook keys)
 are refused. "push" with no refspec pushes the current branch, except with
 --tags/--all/--mirror; "push --delete" always needs an explicit branch.
+clone --recurse-submodules (or --recursive) clones first, then runs the
+authenticated "submodule update --init --recursive" in the new working tree.
 
 Configuration (environment variables override config files):
     GH_APP_ID            GitHub App ID (or client ID)
@@ -132,6 +163,11 @@ Files hold KEY=VALUE lines. Keys before any [section] are defaults; a [name]
 section holds a profile whose values override the defaults. A top-level
 GIT_APP_PROFILE=name selects the default profile. Files are parsed, never
 executed, and secrets (tokens) are never read from them.
+Any key the environment and these files leave unset is read from git config:
+git-app.<key> in lower case with "_" as "-" (e.g. git-app.gh-app-id), profiles
+as [git-app "<name>"], and GIT_USER_NAME/GIT_USER_EMAIL also from
+user.name/user.email. A required key found nowhere is an error.
+GIT_APP_LOG_LEVEL=warn (or --quiet) hides git-app's INFO lines everywhere.
 
 Notes:
     push requires the App to have Contents: Read and write permission.
@@ -330,8 +366,85 @@ _gha_apply_config() {
     done
 }
 
+# --------------------------------------------------------------------------
+# git config as a second source
+# --------------------------------------------------------------------------
+# Every git-app key can also be set in git config, in a "git-app" section:
+#     GH_APP_ID  ->  git-app.gh-app-id      (lower case, "_" -> "-")
+#     [git-app "work"] gh-host = ...        (profile "work")
+# GIT_USER_NAME / GIT_USER_EMAIL also fall back to git's user.name / user.email.
+# git config is read with git's normal scopes (system, global, local).
+
+# _gha_git_cfg_name <KEY>: the git config variable name for a git-app key.
+_gha_git_cfg_name() {
+    local n
+    n="$(_gha_lower "$1")"
+    printf '%s' "${n//_/-}"
+}
+
+# _gha_git_cfg_get <git-config-key>
+# Prints "<origin><TAB><value>" for the effective value, or nothing.
+_gha_git_cfg_get() {
+    git config --show-origin --get "$1" 2>/dev/null || true
+}
+
+# Profile names defined as [git-app "<name>"] sections in git config.
+_gha_git_cfg_profiles() {
+    local key p
+    while IFS= read -r key; do
+        p="${key#git-app.}"
+        [[ "$p" == *.* ]] || continue
+        p="${p%.*}"
+        [[ "$p" =~ ^[A-Za-z0-9._-]+$ ]] || continue
+        case " $_GHA_PROFILES " in
+            *" $p "*) ;;
+            *) _GHA_PROFILES="$_GHA_PROFILES $p" ;;
+        esac
+    done < <(git config --name-only --get-regexp '^git-app\.' 2>/dev/null || true)
+}
+
+# Fills every key that the environment and the git-app config files left
+# unset from git config: git-app.<profile>.<key>, then git-app.<key>, then (for
+# the commit identity) user.name / user.email.
+_gha_apply_git_config() {
+    local k name cand out origin val
+    local -a cands=()
+    for k in $_GHA_CONFIG_KEYS; do
+        [[ -z "${!k}" ]] || continue
+        [[ "$k" != "GIT_APP_PROFILE" ]] || continue
+        name="$(_gha_git_cfg_name "$k")"
+        cands=()
+        if [[ -n "$_GHA_PROFILE" ]]; then cands+=("git-app.${_GHA_PROFILE}.${name}"); fi
+        cands+=("git-app.${name}")
+        case "$k" in
+            GIT_USER_NAME) cands+=("user.name") ;;
+            GIT_USER_EMAIL) cands+=("user.email") ;;
+        esac
+        for cand in "${cands[@]}"; do
+            out="$(_gha_git_cfg_get "$cand")"
+            [[ -n "$out" ]] || continue
+            origin="${out%%$'\t'*}"
+            val="${out#*$'\t'}"
+            [[ -n "$val" ]] || continue
+            case "$k" in
+                GH_APP_PRIVATE_KEY)
+                    # Only a path: a PEM key does not belong in git config.
+                    if grep -q "BEGIN .*PRIVATE KEY" <<< "$val"; then
+                        _gha_fail 2 "git config $cand contains a private key; set it to the path of the PEM file instead."
+                    fi
+                    if [[ "$val" == \~/* ]]; then val="$HOME/${val#\~/}"; fi ;;
+                GIT_APP_LOG_FILE)
+                    if [[ "$val" == \~/* ]]; then val="$HOME/${val#\~/}"; fi ;;
+            esac
+            printf -v "$k" '%s' "$val"
+            printf -v "_GHA_SRC_$k" '%s' "git config $cand (${origin#file:})"
+            break
+        done
+    done
+}
+
 _gha_load_config() {
-    local k f i profile_src=""
+    local k f i profile_src="" out
     _GHA_ENV_KEYS=""
     for k in $_GHA_CONFIG_KEYS; do
         if [[ -n "${!k:-}" ]]; then
@@ -352,8 +465,10 @@ _gha_load_config() {
         [[ -f "$f" ]] || _gha_fail 2 "Config file not found: $f"
         _gha_load_config_file "$f"
     fi
+    _gha_git_cfg_profiles
 
-    # Profile: --profile > environment > top-level GIT_APP_PROFILE in files.
+    # Profile: --profile > environment > top-level GIT_APP_PROFILE in files
+    # > git config git-app.git-app-profile.
     _GHA_PROFILE=""
     if [[ -n "$_GHA_CLI_PROFILE" ]]; then
         _GHA_PROFILE="$_GHA_CLI_PROFILE"
@@ -368,20 +483,29 @@ _gha_load_config() {
                 profile_src="${_GHA_CFG_SRC[i]}"
             fi
         done
+        if [[ -z "$_GHA_PROFILE" ]]; then
+            out="$(_gha_git_cfg_get git-app.git-app-profile)"
+            if [[ -n "$out" ]]; then
+                _GHA_PROFILE="${out#*$'\t'}"
+                out="${out%%$'\t'*}"
+                profile_src="git config git-app.git-app-profile (${out#file:})"
+            fi
+        fi
     fi
     if [[ -n "$_GHA_PROFILE" ]]; then
         [[ "$_GHA_PROFILE" =~ ^[A-Za-z0-9._-]+$ ]] ||
             _gha_fail 2 "Invalid profile name: $_GHA_PROFILE"
         case " $_GHA_PROFILES " in
             *" $_GHA_PROFILE "*) ;;
-            *) _gha_fail 2 "Profile '$_GHA_PROFILE' not found in any config file." \
-                "Available profiles:${_GHA_PROFILES:- (none)}. Define a [$_GHA_PROFILE] section in $(_gha_user_config_path)." ;;
+            *) _gha_fail 2 "Profile '$_GHA_PROFILE' not found in the git-app config files or git config." \
+                "Available profiles:${_GHA_PROFILES:- (none)}. Define a [$_GHA_PROFILE] section in $(_gha_user_config_path), or a [git-app \"$_GHA_PROFILE\"] section in git config." ;;
         esac
     fi
     GIT_APP_PROFILE="$_GHA_PROFILE"
     _GHA_SRC_GIT_APP_PROFILE="${profile_src:-unset}"
 
     _gha_apply_config
+    _gha_apply_git_config
 
     # Defaults and validation for retry/log settings.
     if [[ -z "$GIT_APP_RETRIES" ]]; then
@@ -481,7 +605,7 @@ _gha_require_remote_config() {
         if [[ -z "${!k}" ]]; then missing="$missing $k"; fi
     done
     [[ -z "$missing" ]] || _gha_fail 2 "Missing required configuration:$missing" \
-        "Set environment variables or a config file ($(_gha_user_config_path)); 'rk git-app config init' creates a template."
+        "Not found in the environment, the git-app config files ($(_gha_user_config_path)) or git config (git-app.<key>, e.g. git config --global git-app.gh-app-id 1234). 'rk git-app config init' creates a template."
 
     [[ "$GH_APP_ID" =~ ^[A-Za-z0-9._-]+$ ]] ||
         _gha_fail 2 "GH_APP_ID contains invalid characters."
@@ -877,20 +1001,35 @@ _gha_perm_label() {
     printf '%s' "$label"
 }
 
-# _gha_mint_token <read|write>
+# _gha_mint_token <read|write> [repo-name...]
+# Without repository names the token is for _GHA_REPO_NAME (or, when that is
+# empty, for every repository of the installation). With names, ONE token is
+# minted for all of them; they must belong to _GHA_REPO_OWNER's installation.
 # Extra permissions come from _GHA_EXTRA_PERMS (space-separated, each set to write).
 _gha_mint_token() {
     local perm="$1" request granted token p
+    shift
+    local -a repos=()
+    if [[ $# -gt 0 ]]; then
+        repos=("$@")
+    elif [[ -n "$_GHA_REPO_NAME" ]]; then
+        repos=("$_GHA_REPO_NAME")
+    fi
     local -a extra=()
     for p in $_GHA_EXTRA_PERMS; do extra+=("$p"); done
     # Permissions object: contents plus each extra permission set to write.
     local perms
     perms="$(printf '%s\n' ${extra[@]+"${extra[@]}"} | jq -R -s --arg perm "$perm" \
         'split("\n") | map(select(length > 0)) | map({(.): "write"}) | add + {contents: $perm}')"
-    if [[ -n "$_GHA_REPO_NAME" ]]; then
-        request="$(jq -n --arg repo "$_GHA_REPO_NAME" --argjson perms "$perms" \
-            '{repositories: [$repo], permissions: $perms}')"
-        _gha_log info "Requesting installation token ($(jq -r 'to_entries | map("\(.key): \(.value)") | join(", ")' <<< "$perms")) for ${_GHA_REPO_OWNER}/${_GHA_REPO_NAME}"
+    if [[ ${#repos[@]} -gt 0 ]]; then
+        request="$(printf '%s\n' "${repos[@]}" | jq -R -s --argjson perms "$perms" \
+            '{repositories: (split("\n") | map(select(length > 0))), permissions: $perms}')"
+        local for_label="${_GHA_REPO_OWNER}/${repos[0]}"
+        if [[ ${#repos[@]} -gt 1 ]]; then
+            for_label="${#repos[@]} repositories of ${_GHA_REPO_OWNER}: $(printf '%s, ' "${repos[@]}")"
+            for_label="${for_label%, }"
+        fi
+        _gha_log info "Requesting installation token ($(jq -r 'to_entries | map("\(.key): \(.value)") | join(", ")' <<< "$perms")) for $for_label"
     else
         request="$(jq -n --argjson perms "$perms" '{permissions: $perms}')"
         _gha_log info "Requesting installation token ($(jq -r 'to_entries | map("\(.key): \(.value)") | join(", ")' <<< "$perms")) for all installation repositories"
@@ -985,8 +1124,99 @@ _gha_session_reuse() {
 
     _GHA_TOKEN="$GIT_APP_SESSION_TOKEN"
     _GHA_SESSION_REUSED=1
-    _gha_log info "Reusing session token for ${_GHA_REPO_OWNER}/${_GHA_REPO_NAME} (about $(((exp - now) / 60)) min left)"
+    if [[ "$have" == "*" ]]; then _GHA_TOKEN_REPOS="*"; else _GHA_TOKEN_REPOS="$have"; fi
+    _gha_log info "Reusing session token for ${2:-${_GHA_REPO_OWNER}/${_GHA_REPO_NAME}} (about $(((exp - now) / 60)) min left)"
     return 0
+}
+
+# Checks with the App JWT that <owner>/<name> is covered by installation
+# GH_APP_INSTALLATION_ID, so a repository missing from it is named.
+# _gha_check_repo_installed <owner> <name> [what, e.g. "submodule libs/a"]
+_gha_check_repo_installed() {
+    local owner="$1" name="$2" what="${3:+ ($3)}" id
+    _gha_api GET "${_GHA_API_BASE}/repos/${owner}/${name}/installation" "$_GHA_JWT"
+    case "$_GHA_HTTP_CODE" in
+        200)
+            id="$(_gha_json '.id | select(type == "number") | tostring')"
+            [[ "$id" == "$GH_APP_INSTALLATION_ID" ]] ||
+                _gha_fail 3 "Repository ${owner}/${name}${what} is in App installation ${id:-?}, not $GH_APP_INSTALLATION_ID." \
+                    "One token covers one installation. Update these submodules separately (e.g. with another --profile)."
+            ;;
+        404)
+            _gha_fail 3 "Repository ${owner}/${name}${what} is not accessible to the GitHub App (HTTP 404)." \
+                "Add it to the repository selection of installation $GH_APP_INSTALLATION_ID, or check the submodule URL." ;;
+        *) _gha_http_fail "Installation lookup for ${owner}/${name}" ;;
+    esac
+}
+
+# Revokes the current token (unless it belongs to a session or is kept) and
+# forgets it.
+_gha_revoke_token() {
+    if [[ -n "$_GHA_TOKEN" && "$_GHA_SESSION_REUSED" != "1" && "$_GHA_KEEP_TOKEN" != "1" ]]; then
+        local code
+        code="$(_gha_curl_with_bearer "$_GHA_TOKEN" \
+            --silent --show-error \
+            --connect-timeout 10 --max-time 30 \
+            --output /dev/null --write-out '%{http_code}' \
+            --request DELETE "${_GHA_API_BASE}/installation/token" \
+            --header "Accept: application/vnd.github+json" 2>/dev/null || true)"
+        if [[ "$code" == "204" ]]; then
+            _gha_log info "Installation token revoked"
+        else
+            _gha_log warn "Token revocation returned HTTP ${code:-no response}; it expires within 1 hour"
+        fi
+    fi
+    _GHA_TOKEN=""
+    _GHA_TOKEN_REPOS=""
+    _GHA_SESSION_REUSED=0
+}
+
+# Makes _GHA_TOKEN valid for every <name> of <owner>: keeps the current token
+# when it already covers them, otherwise reuses a session token or mints ONE
+# new token for all of them (revoking the previous one).
+# _gha_mint_for_repos <read|write> <owner> <name...>
+_gha_mint_for_repos() {
+    local perm="$1" owner="$2" name r covered=1 want="" label
+    shift 2
+    for name in "$@"; do want="$want $(_gha_lower "$owner/$name")"; done
+    want="${want# }"
+
+    if [[ -n "$_GHA_TOKEN" ]]; then
+        if [[ "$_GHA_TOKEN_REPOS" != "*" ]]; then
+            for r in $want; do
+                case " $_GHA_TOKEN_REPOS " in *" $r "*) ;; *) covered=0 ;; esac
+            done
+        fi
+        if (( covered )); then
+            _gha_log debug "Current token already covers: $want"
+            return 0
+        fi
+        _gha_revoke_token
+    fi
+
+    _GHA_REPO_OWNER="$owner"
+    _GHA_REPO_NAME="$1"
+    label="$owner/$1"
+    if [[ $# -gt 1 ]]; then label="$# repositories of $owner"; fi
+    if [[ $# -eq 1 || "${GIT_APP_SESSION_REPO:-}" == "*" ]]; then
+        if _gha_session_reuse "$perm" "$label"; then return 0; fi
+    elif [[ -n "${GIT_APP_SESSION_TOKEN:-}" ]]; then
+        _gha_log info "Session token is for '${GIT_APP_SESSION_REPO:-?}', not for all of: $want; requesting a separate token"
+    fi
+
+    _gha_check_private_key
+    _gha_make_jwt
+    _gha_resolve_installation
+    _gha_validate_installation
+    for name in "$@"; do
+        _gha_check_repo_installed "$owner" "$name" "$(_gha_sm_label "$owner/$name")"
+    done
+    _gha_mint_token "$perm" "$@"
+    for name in "$@"; do
+        _GHA_REPO_NAME="$name"
+        _gha_validate_repo "$perm"
+    done
+    _GHA_TOKEN_REPOS="$want"
 }
 
 # --------------------------------------------------------------------------
@@ -1109,20 +1339,7 @@ _gha_cleanup() {
 
     # Revoke the installation token as soon as this operation ends, unless it
     # belongs to an enclosing session (the session owner revokes it).
-    if [[ -n "$_GHA_TOKEN" && "$_GHA_SESSION_REUSED" != "1" && "$_GHA_KEEP_TOKEN" != "1" ]]; then
-        local code
-        code="$(_gha_curl_with_bearer "$_GHA_TOKEN" \
-            --silent --show-error \
-            --connect-timeout 10 --max-time 30 \
-            --output /dev/null --write-out '%{http_code}' \
-            --request DELETE "${_GHA_API_BASE}/installation/token" \
-            --header "Accept: application/vnd.github+json" 2>/dev/null || true)"
-        if [[ "$code" == "204" ]]; then
-            _gha_log info "Installation token revoked"
-        else
-            _gha_log warn "Token revocation returned HTTP ${code:-no response}; it expires within 1 hour"
-        fi
-    fi
+    _gha_revoke_token
 
     if [[ -n "$_GHA_TMP_DIR" && -d "$_GHA_TMP_DIR" ]]; then rm -rf "$_GHA_TMP_DIR"; fi
     _GHA_TOKEN=""
@@ -1132,6 +1349,13 @@ _gha_cleanup() {
 
 _gha_configure_identity() {
     local repo_dir="$1"
+    # An identity from git's own user.name/user.email is used by git anyway;
+    # copying it into the repository would only pin it there.
+    if [[ "${_GHA_SRC_GIT_USER_NAME:-}" == "git config user."* &&
+          "${_GHA_SRC_GIT_USER_EMAIL:-}" == "git config user."* ]]; then
+        _gha_log debug "Commit identity comes from git config user.name/user.email; not writing it to $repo_dir"
+        return 0
+    fi
     if [[ -n "${GIT_USER_NAME:-}" && -n "${GIT_USER_EMAIL:-}" ]]; then
         if [[ ! -d "$repo_dir" ]]; then
             _gha_log warn "Cannot set commit identity: directory not found: $repo_dir"
@@ -1327,6 +1551,412 @@ _gha_detect_repo_url() {
 }
 
 # --------------------------------------------------------------------------
+# Submodules
+# --------------------------------------------------------------------------
+# Git does not hand the parent's url.*.insteadOf / -c settings to submodule
+# child processes on every version, but it does keep environment variables
+# such as GIT_ASKPASS. So git-app never relies on a rewrite reaching a child:
+#  - a submodule that still has to be cloned gets -c submodule.<name>.url=<clean
+#    HTTPS URL> on the parent `git submodule update`; git passes that URL to the
+#    child clone on its command line, and askpass answers for it;
+#  - a submodule that is already cloned is fetched by git-app itself (same
+#    pinning as `git-app fetch`) before `git submodule update` runs;
+#  - submodules on other hosts run in a separate plain `git submodule update`
+#    whose environment has no token at all.
+# Nothing is written to .git/config or .gitmodules beyond what git itself
+# records for --init.
+
+# _gha_host_of_url <url>: lower-case host of an https/http/ssh/scp-style URL;
+# prints nothing for local paths and unknown forms.
+_gha_host_of_url() {
+    local u="$1" re='^[A-Za-z0-9._-]+@([A-Za-z0-9.-]+):'
+    case "$u" in
+        *://*)
+            u="${u#*://}"; u="${u%%/*}"; u="${u##*@}"
+            _gha_lower "${u%%:*}" ;;
+        *)
+            if [[ "$u" =~ $re ]]; then _gha_lower "${BASH_REMATCH[1]}"; fi ;;
+    esac
+}
+
+# _gha_sm_resolve_url <superproject-top> <url>
+# Absolute URL of a submodule URL. "./" and "../" URLs resolve against the
+# superproject's default remote (remote of the current branch, else origin),
+# as git does. Prints the URL unchanged when it is not relative, and nothing
+# when it cannot be resolved (git then resolves it against the local path).
+_gha_sm_resolve_url() {
+    local top="$1" url="$2" base branch remote=""
+    case "$url" in ./* | ../*) ;; *) printf '%s' "$url"; return 0 ;; esac
+    branch="$(git -C "$top" symbolic-ref --quiet --short HEAD 2>/dev/null)" || branch=""
+    if [[ -n "$branch" ]]; then
+        remote="$(git -C "$top" config --get "branch.${branch}.remote" 2>/dev/null)" || remote=""
+    fi
+    base="$(git -C "$top" remote get-url "${remote:-origin}" 2>/dev/null)" || return 0
+    while [[ "$base" == */ ]]; do base="${base%/}"; done
+    while :; do
+        case "$url" in
+            ./*) url="${url#./}" ;;
+            ../*)
+                url="${url#../}"
+                if [[ "$base" == *://* ]]; then
+                    [[ "${base#*://}" == */* ]] || return 0
+                    base="${base%/*}"
+                elif [[ "$base" == *:*/* || "$base" != *:* ]]; then
+                    [[ "$base" == */* ]] || return 0
+                    base="${base%/*}"
+                else
+                    base="${base%%:*}:"   # git@host:repo.git -> git@host:
+                fi
+                ;;
+            *) break ;;
+        esac
+    done
+    if [[ "$base" == *: ]]; then printf '%s%s' "$base" "$url"; else printf '%s/%s' "$base" "$url"; fi
+}
+
+# Submodule path for "owner/repo" (for messages), from the current level.
+_gha_sm_label() {
+    local i want
+    want="$(_gha_lower "$1")"
+    for ((i = 0; i < ${#_GHA_SM_GH_REPOS[@]}; i++)); do
+        if [[ "$(_gha_lower "${_GHA_SM_GH_REPOS[i]}")" == "$want" ]]; then
+            printf 'submodule %s' "${_GHA_SM_GH_PATHS[i]}"
+            return 0
+        fi
+    done
+}
+
+# _gha_sm_gitlinks <dir> [git ls-files options/pathspecs...]
+# Prints the gitlink (submodule) paths of the index, NUL-terminated.
+# A pathspec that matches nothing is an error, as in git.
+_gha_sm_gitlinks() {
+    local dir="$1" entry out
+    shift
+    out="${_GHA_TMP_DIR}/ls-files"
+    git -C "$dir" ls-files -s -z "$@" > "$out" ||
+        _gha_fail 2 "No submodule matches the given path(s)."
+    while IFS= read -r -d '' entry; do
+        if [[ "${entry%% *}" == "160000" ]]; then printf '%s\0' "${entry#*$'\t'}"; fi
+    done < "$out"
+}
+
+# _gha_sm_collect <superproject-top> [path...]
+# Sorts the submodules of <top> (all, or the given top-relative paths) into
+# those on GH_HOST (_GHA_SM_GH_*) and the others (_GHA_SM_OTHER_PATHS).
+# Uninitialised submodules are left out unless --init was given, as in git.
+_gha_sm_collect() {
+    local top="$1" path name url host i entry key gh_name
+    shift
+    _GHA_SM_GH_NAMES=(); _GHA_SM_GH_PATHS=(); _GHA_SM_GH_URLS=(); _GHA_SM_GH_REPOS=()
+    _GHA_SM_OTHER_PATHS=()
+    gh_name="${GH_HOST#https://}"
+    gh_name="$(_gha_lower "${gh_name%%:*}")"
+
+    local -a paths=() map_names=() map_paths=()
+    if [[ $# -gt 0 ]]; then
+        paths=("$@")
+    else
+        while IFS= read -r -d '' path; do paths+=("$path"); done < <(_gha_sm_gitlinks "$top")
+    fi
+    [[ ${#paths[@]} -gt 0 ]] || return 0
+
+    # path -> name, from .gitmodules (submodule.<name>.path = <path>)
+    if [[ -f "$top/.gitmodules" ]]; then
+        while IFS= read -r -d '' entry; do
+            key="${entry%%$'\n'*}"
+            key="${key#submodule.}"
+            map_names+=("${key%.path}")
+            map_paths+=("${entry#*$'\n'}")
+        done < <(git -C "$top" config --file .gitmodules -z --get-regexp '^submodule\..*\.path$' 2>/dev/null || true)
+    fi
+
+    for path in "${paths[@]}"; do
+        name=""
+        for ((i = 0; i < ${#map_paths[@]}; i++)); do
+            if [[ "${map_paths[i]}" == "$path" ]]; then name="${map_names[i]}"; break; fi
+        done
+        if [[ -z "$name" ]]; then
+            _gha_log warn "No .gitmodules entry for submodule path '$path'; leaving it to git"
+            _GHA_SM_OTHER_PATHS+=("$path")
+            continue
+        fi
+        # The URL in .git/config (set by init/sync) wins over .gitmodules.
+        url="$(git -C "$top" config --local --get "submodule.${name}.url" 2>/dev/null)" || url=""
+        if [[ -z "$url" ]]; then
+            if [[ "$_GHA_SM_INIT" != "1" ]]; then
+                _gha_log debug "Submodule '$path' is not initialised; skipped (use --init)"
+                continue
+            fi
+            url="$(git -C "$top" config --file .gitmodules --get "submodule.${name}.url" 2>/dev/null)" || url=""
+        fi
+        url="$(_gha_sm_resolve_url "$top" "$url")"
+        host="$(_gha_host_of_url "$url")"
+        if [[ -n "$host" && "$host" == "$gh_name" && "$url" != http://* ]]; then
+            [[ "$name" != *[=$'\n']* ]] ||
+                _gha_fail 2 "Submodule name '$name' contains '=' or a newline; git-app cannot pass its URL safely."
+            _gha_parse_repo_url "$url"
+            _GHA_SM_GH_NAMES+=("$name")
+            _GHA_SM_GH_PATHS+=("$path")
+            _GHA_SM_GH_URLS+=("$_GHA_NORMALIZED_URL")
+            _GHA_SM_GH_REPOS+=("${_GHA_REPO_OWNER}/${_GHA_REPO_NAME}")
+        else
+            local where="a local or unsupported URL"
+            if [[ -n "$host" ]]; then where="host '$host'"; fi
+            if [[ "$url" == http://* ]]; then where="an insecure http:// URL"; fi
+            _gha_log warn "Submodule '$path' is on $where, not GH_HOST ($gh_name): it runs with your own git credentials; the App token is not used."
+            _GHA_SM_OTHER_PATHS+=("$path")
+        fi
+    done
+}
+
+# Fetches an already cloned submodule on GH_HOST with the App token, so the
+# `git submodule update` child never has to fetch through a stored SSH URL or
+# a URL with an embedded credential. Without --remote only a submodule that
+# lacks its recorded commit is fetched (git would fetch it too).
+# _gha_sm_prefetch <top> <path> <clean-url>
+_gha_sm_prefetch() {
+    local top="$1" path="$2" clean="$3" dir sha branch remote="" real
+    dir="$top/$path"
+    [[ -e "$dir/.git" ]] || return 0
+    real="$(cd "$dir" && pwd -P)"
+    [[ "$(git -C "$dir" rev-parse --show-toplevel 2>/dev/null)" == "$real" ]] || return 0
+    sha="$(git -C "$top" rev-parse --verify --quiet ":$path" 2>/dev/null)" || sha=""
+    if [[ "$_GHA_SM_REMOTE" != "1" && -n "$sha" ]] &&
+        git -C "$dir" cat-file -e "${sha}^{commit}" 2>/dev/null; then
+        return 0
+    fi
+    branch="$(git -C "$dir" symbolic-ref --quiet --short HEAD 2>/dev/null)" || branch=""
+    if [[ -n "$branch" ]]; then
+        remote="$(git -C "$dir" config --get "branch.${branch}.remote" 2>/dev/null)" || remote=""
+    fi
+    remote="${remote:-origin}"
+    if ! git -C "$dir" remote get-url "$remote" >/dev/null 2>&1; then
+        _gha_log warn "Submodule '$path' has no remote '$remote'; leaving the fetch to git"
+        return 0
+    fi
+    local -a fopts=()
+    if [[ "$_GHA_SM_QUIET" == "1" ]]; then fopts+=(--quiet); fi
+    if [[ -n "$_GHA_SM_DEPTH" ]]; then fopts+=(--depth "$_GHA_SM_DEPTH"); fi
+    _gha_log info "Fetching submodule '$path' from $clean"
+    _GHA_NORMALIZED_URL="$clean"
+    _gha_git_remote "$dir" "$remote" -C "$dir" fetch ${fopts[@]+"${fopts[@]}"} "$remote" ||
+        _gha_fail 1 "Fetch failed in submodule path '$path'."
+    if [[ -n "$sha" ]] && ! git -C "$dir" cat-file -e "${sha}^{commit}" 2>/dev/null; then
+        # The recorded commit is not on a branch tip: fetch it directly, as git does.
+        _gha_git_remote "$dir" "$remote" -C "$dir" fetch ${fopts[@]+"${fopts[@]}"} "$remote" "$sha" ||
+            _gha_fail 1 "Fetch of commit $sha failed in submodule path '$path'."
+    fi
+}
+
+# Updates the submodules of one superproject level, then (with --recursive)
+# the levels below it, discovering each level after the one above is checked
+# out. Each level's GH_HOST repositories are covered by ONE token.
+# _gha_sm_update <superproject-top> <level> [top-relative path...]
+_gha_sm_update() {
+    local top="$1" level="$2" i owner path
+    shift 2
+    (( level <= 10 )) ||
+        _gha_fail 2 "Submodules are nested more than 10 levels deep under $top; stopping."
+
+    local -a qopt=()
+    if [[ "$_GHA_SM_QUIET" == "1" ]]; then qopt=(--quiet); fi
+    if [[ "$_GHA_SM_INIT" == "1" ]]; then
+        # Plain git: records the .gitmodules URL in .git/config, exactly as
+        # `git submodule update --init` would. No network, no token.
+        if [[ "$_GHA_DRY_RUN" == "1" ]]; then
+            _gha_log info "Would run: $(_gha_quote_cmd git -C "$top" submodule ${qopt[@]+"${qopt[@]}"} init -- "$@")"
+        else
+            git -C "$top" submodule ${qopt[@]+"${qopt[@]}"} init -- "$@"
+        fi
+    fi
+
+    _gha_sm_collect "$top" "$@"
+    # Copy: deeper levels reuse the globals.
+    local -a names=() paths=() urls=() repos=() others=() repo_names=()
+    if [[ ${#_GHA_SM_GH_NAMES[@]} -gt 0 ]]; then
+        names=("${_GHA_SM_GH_NAMES[@]}"); paths=("${_GHA_SM_GH_PATHS[@]}")
+        urls=("${_GHA_SM_GH_URLS[@]}"); repos=("${_GHA_SM_GH_REPOS[@]}")
+    fi
+    if [[ ${#_GHA_SM_OTHER_PATHS[@]} -gt 0 ]]; then others=("${_GHA_SM_OTHER_PATHS[@]}"); fi
+
+    if [[ ${#names[@]} -eq 0 && ${#others[@]} -eq 0 ]]; then
+        _gha_log info "No initialised submodules to update in $top"
+        return 0
+    fi
+
+    local -a update_opts=()
+    if [[ ${#_GHA_SM_OPTS[@]} -gt 0 ]]; then update_opts=("${_GHA_SM_OPTS[@]}"); fi
+
+    if [[ ${#names[@]} -gt 0 ]]; then
+        # One token per installation: every repository must have the same owner.
+        owner="${repos[0]%%/*}"
+        for ((i = 0; i < ${#repos[@]}; i++)); do
+            if [[ "$(_gha_lower "${repos[i]%%/*}")" != "$(_gha_lower "$owner")" ]]; then
+                _gha_fail 2 "Submodules on $GH_HOST belong to different owners ('$owner' for ${paths[0]}, '${repos[i]%%/*}' for ${paths[i]})." \
+                    "One token covers one App installation. Update them separately: git-app submodule update <path>, with the matching --profile."
+            fi
+            case " ${repo_names[*]:-} " in
+                *" ${repos[i]#*/} "*) ;;
+                *) repo_names+=("${repos[i]#*/}") ;;
+            esac
+        done
+
+        local -a cargs=()
+        _GHA_RCFG_K=(); _GHA_RCFG_V=()
+        for ((i = 0; i < ${#names[@]}; i++)); do
+            cargs+=(-c "submodule.${names[i]}.url=${urls[i]}")
+            # Where git does pass config to the child clone, this full-URL
+            # rule also beats host-wide https -> ssh insteadOf rewrites.
+            _GHA_RCFG_K+=("url.${urls[i]}.insteadOf"); _GHA_RCFG_V+=("${urls[i]}")
+        done
+        local -a gh_opts=()
+        if [[ ${#update_opts[@]} -gt 0 ]]; then gh_opts=("${update_opts[@]}"); fi
+        if [[ "$_GHA_SM_REMOTE" == "1" && "$_GHA_SM_NOFETCH" != "1" ]]; then
+            gh_opts+=(--no-fetch)   # git-app fetched them already (_gha_sm_prefetch)
+        fi
+        local -a cmd=(-C "$top" submodule ${qopt[@]+"${qopt[@]}"} update ${gh_opts[@]+"${gh_opts[@]}"} -- "${paths[@]}")
+
+        if [[ "$_GHA_DRY_RUN" == "1" ]]; then
+            _gha_log info "Would mint ONE token (contents: read) for ${#repo_names[@]} repositor$([[ ${#repo_names[@]} -eq 1 ]] && printf 'y' || printf 'ies') of $owner on $GH_HOST: $(printf '%s, ' "${repo_names[@]}" | sed 's/, $//')"
+            for ((i = 0; i < ${#names[@]}; i++)); do
+                _gha_log info "  ${paths[i]} -> ${urls[i]}"
+            done
+            _gha_log info "Would run: git -c credential.helper= $(_gha_quote_cmd "${cargs[@]}" "${cmd[@]}")"
+            _gha_log info "  with GIT_CONFIG_* (environment): url.<clean-url>.insteadOf=<clean-url> for each, so global insteadOf rewrites cannot turn them into SSH"
+        else
+            _gha_mint_for_repos read "$owner" "${repo_names[@]}"
+            if [[ -z "$_GHA_ASKPASS" ]]; then _gha_write_askpass; fi
+            if [[ "$_GHA_SM_NOFETCH" != "1" ]]; then
+                for ((i = 0; i < ${#names[@]}; i++)); do
+                    _gha_sm_prefetch "$top" "${paths[i]}" "${urls[i]}"
+                done
+            fi
+            _gha_rcfg_to_env
+            _gha_log info "Updating submodules on $GH_HOST in $top: ${paths[*]}"
+            ( export "${_GHA_CFG_ENV[@]}"; _gha_git "${cargs[@]}" "${cmd[@]}" ) ||
+                _gha_fail 1 "git submodule update failed in $top."
+        fi
+    fi
+
+    if [[ ${#others[@]} -gt 0 ]]; then
+        local -a ocmd=(git -C "$top" submodule ${qopt[@]+"${qopt[@]}"} update ${update_opts[@]+"${update_opts[@]}"} -- "${others[@]}")
+        if [[ "$_GHA_DRY_RUN" == "1" ]]; then
+            _gha_log info "Would run without the App token: $(_gha_quote_cmd "${ocmd[@]}")"
+        else
+            # No token in this environment, not even an enclosing session's.
+            env -u GIT_APP_SESSION_TOKEN -u GH_APP_TOKEN "${ocmd[@]}" ||
+                _gha_fail 1 "git submodule update failed in $top (submodules not on $GH_HOST)."
+        fi
+    fi
+
+    if [[ "$_GHA_SM_RECURSIVE" == "1" ]]; then
+        local -a all=() pending=()
+        if [[ ${#paths[@]} -gt 0 ]]; then all+=("${paths[@]}"); fi
+        if [[ ${#others[@]} -gt 0 ]]; then all+=("${others[@]}"); fi
+        for path in "${all[@]}"; do
+            if [[ -f "$top/$path/.gitmodules" && -e "$top/$path/.git" ]]; then
+                _gha_sm_update "$top/$path" $((level + 1))
+            elif [[ ! -e "$top/$path/.git" ]]; then
+                pending+=("$path")
+            fi
+        done
+        if [[ "$_GHA_DRY_RUN" == "1" && ${#pending[@]} -gt 0 ]]; then
+            _gha_log info "Nested submodules of ${pending[*]} are known only after checkout; a real run updates them level by level, minting a token for each level"
+        fi
+    fi
+}
+
+# --------------------------------------------------------------------------
+# Plain git pass-through
+# --------------------------------------------------------------------------
+# True when a pass-through git command creates commits or annotated tags and
+# so needs the commit identity.
+# _gha_needs_identity <git-command> [args...]
+_gha_needs_identity() {
+    local gcmd="$1" a
+    shift
+    case "$gcmd" in
+        merge | rebase | cherry-pick | am | revert) return 0 ;;
+        stash)
+            case "${1:-push}" in push | save | -*) return 0 ;; esac
+            return 1 ;;
+        tag)
+            for a in "$@"; do
+                case "$a" in
+                    --) break ;;
+                    --annotate | --sign | --local-user* | --message* | --file*) return 0 ;;
+                    --*) ;;
+                    -?*) if [[ "$a" == -*[asumF]* ]]; then return 0; fi ;;
+                esac
+            done
+            return 1 ;;
+    esac
+    return 1
+}
+
+# Runs `git <command> <args>` in the current directory (so relative pathspecs
+# resolve as in git), with no token.
+_gha_passthrough() {
+    local top
+    if _gha_needs_identity "$@" && top="$(git rev-parse --show-toplevel 2>/dev/null)"; then
+        # Same sources as git-app's own actions: environment, git-app config
+        # files, git config.
+        _gha_load_config
+        if [[ -n "$GIT_USER_NAME" && -n "$GIT_USER_EMAIL" ]]; then
+            _gha_configure_identity "$top"
+        fi
+    fi
+    exec git "$@"
+}
+
+# Refuses `git config` values that embed credentials: git-app's model is that
+# tokens are minted per operation and never stored in configuration.
+# _gha_config_check_value <key> <value>
+_gha_config_check_value() {
+    local key="$1" val="$2"
+    local cred_re='[A-Za-z][A-Za-z0-9+.-]*://[^/@[:space:]]*:[^/@[:space:]]*@'
+    local tok_re='gh[pousr]_[A-Za-z0-9]{16,}'
+    if [[ "$val" =~ $cred_re || "$val" =~ $tok_re || "$(_gha_lower "$val")" == *x-access-token* ]]; then
+        _gha_fail 2 "Refusing to store a credential in git config ('$key')." \
+            "git-app supplies tokens per operation. Store the URL without credentials, e.g. https://host/org/repo.git."
+    fi
+}
+
+# Checks the value(s) a `git config` command would write.
+_gha_config_reject_credentials() {
+    local a writes=1
+    local -a pos=()
+    while [[ $# -gt 0 ]]; do
+        a="$1"; shift
+        case "$a" in
+            --) while [[ $# -gt 0 ]]; do pos+=("$1"); shift; done ;;
+            --get | --get-all | --get-regexp | --get-urlmatch | --get-color | --get-colorbool | \
+                -l | --list | --unset | --unset-all | --remove-section | --rename-section | -e | --edit)
+                writes=0 ;;
+            -f | --file | --blob | --type | --default | --value)
+                if [[ $# -gt 0 ]]; then shift; fi ;;
+            --comment)
+                if [[ $# -gt 0 ]]; then _gha_config_check_value "--comment" "$1"; shift; fi ;;
+            --comment=*) _gha_config_check_value "--comment" "${a#--comment=}" ;;
+            -*) ;;
+            *) pos+=("$a") ;;
+        esac
+    done
+    [[ ${#pos[@]} -gt 0 ]] || return 0
+    # Subcommand form (git 2.46+): git config set|get|list|unset|...
+    case "${pos[0]}" in
+        set)
+            if [[ ${#pos[@]} -ge 3 ]]; then _gha_config_check_value "${pos[1]}" "${pos[2]}"; fi
+            return 0 ;;
+        get | list | unset | rename-section | remove-section | edit) return 0 ;;
+    esac
+    if [[ "$writes" == "1" && ${#pos[@]} -ge 2 ]]; then
+        _gha_config_check_value "${pos[0]}" "${pos[1]}"
+    fi
+    return 0
+}
+
+# --------------------------------------------------------------------------
 # Entry point
 # --------------------------------------------------------------------------
 git_app() {
@@ -1357,17 +1987,52 @@ git_app() {
     done
     if [[ -z "$action" ]]; then git_app_usage; return 0; fi
 
+    # Log level for the commands that run before the configuration is loaded
+    # (pass-through, git config). _gha_load_config applies it again later,
+    # including a level set in a config file or git config.
+    if [[ -n "$_GHA_CLI_LEVEL" ]]; then
+        _GHA_LOG_LEVEL="$(_gha_level_num "$_GHA_CLI_LEVEL")"
+    elif [[ -n "${GIT_APP_LOG_LEVEL:-}" ]]; then
+        _GHA_LOG_LEVEL="$(_gha_level_num "$GIT_APP_LOG_LEVEL")" || _GHA_LOG_LEVEL=2
+    fi
+
     case "$action" in
-        clone | add | commit | fetch | pull | push | ls-remote | check | session | token | revoke | config | sps) ;;
-        *)
-            # Passthrough standard git commands (status, checkout, branch, switch, diff, log, etc.)
-            repo_dir="$(git rev-parse --show-toplevel 2>/dev/null)" || repo_dir=""
-            if [[ -n "$repo_dir" ]]; then
-                _gha_configure_identity "$repo_dir"
-                exec git -C "$repo_dir" "$action" "$@"
-            else
-                exec git "$action" "$@"
+        clone | add | commit | fetch | pull | push | ls-remote | check | session | token | revoke | sps) ;;
+        config)
+            # show/init/profiles are git-app's own configuration; anything
+            # else is `git config`, run from the current directory, no token.
+            case "${1:-}" in
+                "" | show | init | profiles) ;;
+                *)
+                    _gha_config_reject_credentials "$@"
+                    if [[ "$_GHA_DRY_RUN" == "1" ]]; then
+                        _gha_log info "DRY RUN: would run: $(_gha_quote_cmd git config "$@")"
+                        return 0
+                    fi
+                    exec git config "$@"
+                    ;;
+            esac
+            ;;
+        submodule)
+            # Only `update` touches the network; every other subcommand
+            # (init, status, summary, foreach, deinit, absorbgitdirs,
+            # set-url, set-branch, sync, add) is plain git, no token.
+            local -a sm_lead=()
+            while [[ "${1:-}" == "-q" || "${1:-}" == "--quiet" ]]; do sm_lead+=("$1"); shift; done
+            if [[ "${1:-}" != "update" ]]; then
+                if [[ "$_GHA_DRY_RUN" == "1" ]]; then
+                    _gha_log info "DRY RUN: would run: $(_gha_quote_cmd git submodule ${sm_lead[@]+"${sm_lead[@]}"} "$@")"
+                    return 0
+                fi
+                exec git submodule ${sm_lead[@]+"${sm_lead[@]}"} "$@"
             fi
+            shift
+            if [[ ${#sm_lead[@]} -gt 0 ]]; then set -- "${sm_lead[@]}" "$@"; fi
+            ;;
+        *)
+            # Passthrough standard git commands (status, checkout, branch,
+            # switch, diff, log, ...) in the current directory, no token.
+            _gha_passthrough "$action" "$@"
             ;;
     esac
 
@@ -1382,7 +2047,7 @@ git_app() {
         commit | push)
             [[ -n "$GIT_USER_NAME" && -n "$GIT_USER_EMAIL" ]] ||
                 _gha_fail 2 "GIT_USER_NAME and GIT_USER_EMAIL are required for '$action'." \
-                    "Set both in the environment or a config file (see 'rk git-app config')."
+                    "Not found in the environment, the git-app config files or git config (git-app.git-user-name / git-app.git-user-email, or user.name / user.email)."
             local email_re='^[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}$'
             [[ "$GIT_USER_EMAIL" =~ $email_re ]] ||
                 _gha_fail 2 "GIT_USER_EMAIL is not a valid email address: $GIT_USER_EMAIL" \
@@ -1512,6 +2177,8 @@ EOF
     chmod 700 "$_GHA_TMP_DIR"
 
     local remote="origin" repo_url="" destination="" perm="read" target="" n i
+    local clone_recurse=0 clone_sm_shallow=0 clone_sm_remote=0 clone_no_wt=0 clone_sm_quiet=0
+    local -a clone_sm_opts=() clone_sm_paths=() sm_pathspecs=()
     local -a refspecs=()
     local -a session_cmd=()
     _GHA_CMD=()
@@ -1525,7 +2192,44 @@ EOF
             repo_url="${_GHA_POS[0]}"
             destination="${_GHA_POS[1]:-}"
             _gha_parse_repo_url "$repo_url"
-            _GHA_CMD=(clone ${_GHA_OPTS[@]+"${_GHA_OPTS[@]}"} -- "$_GHA_NORMALIZED_URL")
+            # --recurse-submodules / --recursive: git clone would fetch the
+            # submodules in child processes that git-app cannot authenticate.
+            # Clone without them, then run the authenticated submodule update.
+            local -a copts=()
+            local o oname cvalopts
+            cvalopts="$(_gha_value_options clone)"
+            for ((i = 0; i < ${#_GHA_OPTS[@]}; i++)); do
+                o="${_GHA_OPTS[i]}"
+                oname="${o%%=*}"
+                if [[ "$o" != *=* && "$cvalopts" == *" $oname "* ]]; then
+                    copts+=("$o" "${_GHA_OPTS[i + 1]}")
+                    case "$oname" in -j | --jobs) clone_sm_opts+=(--jobs "${_GHA_OPTS[i + 1]}") ;; esac
+                    i=$((i + 1))
+                    continue
+                fi
+                if [[ "$oname" == --recurs* && ( "--recurse-submodules" == "$oname"* || "--recursive" == "$oname"* ) ]]; then
+                    clone_recurse=1
+                    if [[ "$o" == *=* ]]; then clone_sm_paths+=("${o#*=}"); fi
+                    continue
+                fi
+                case "$o" in
+                    --no-recurse-submodules) clone_recurse=0; clone_sm_paths=(); continue ;;
+                    --shallow-submodules) clone_sm_shallow=1; continue ;;
+                    --no-shallow-submodules) clone_sm_shallow=0; continue ;;
+                    --remote-submodules) clone_sm_remote=1; continue ;;
+                    --no-remote-submodules) clone_sm_remote=0; continue ;;
+                    --bare | --mirror | -n | --no-checkout) clone_no_wt=1 ;;
+                    -q | --quiet) clone_sm_quiet=1 ;;
+                    -j?*) clone_sm_opts+=(--jobs "${o#-j}") ;;
+                    --jobs=*) clone_sm_opts+=("$o") ;;
+                esac
+                copts+=("$o")
+            done
+            if [[ "$clone_recurse" == "1" && "$clone_no_wt" == "1" ]]; then
+                _gha_log warn "No working tree (--bare/--mirror/--no-checkout): submodules are not updated"
+                clone_recurse=0
+            fi
+            _GHA_CMD=(clone ${copts[@]+"${copts[@]}"} -- "$_GHA_NORMALIZED_URL")
             if [[ -n "$destination" ]]; then _GHA_CMD+=("$destination"); fi
             ;;
         fetch | pull | push)
@@ -1587,6 +2291,35 @@ EOF
             for ((i = 1; i < ${#_GHA_POS[@]}; i++)); do lsrest+=("${_GHA_POS[i]}"); done
             _GHA_CMD=(ls-remote ${_GHA_OPTS[@]+"${_GHA_OPTS[@]}"} "$_GHA_NORMALIZED_URL" ${lsrest[@]+"${lsrest[@]}"})
             ;;
+        submodule)
+            # git-app submodule update [options] [--] [<path>...]
+            repo_dir="$(git rev-parse --show-toplevel 2>/dev/null)" ||
+                _gha_fail 2 "Run 'rk git-app submodule update' from inside a Git working tree."
+            _GHA_SM_OPTS=()
+            while [[ $# -gt 0 ]]; do
+                case "$1" in
+                    --) shift; while [[ $# -gt 0 ]]; do sm_pathspecs+=("$1"); shift; done; break ;;
+                    --init) _GHA_SM_INIT=1; _GHA_SM_OPTS+=("$1") ;;
+                    --recursive) _GHA_SM_RECURSIVE=1 ;;
+                    --remote) _GHA_SM_REMOTE=1; _GHA_SM_OPTS+=("$1") ;;
+                    -N | --no-fetch) _GHA_SM_NOFETCH=1; _GHA_SM_OPTS+=("$1") ;;
+                    -q | --quiet) _GHA_SM_QUIET=1 ;;
+                    --depth)
+                        [[ $# -ge 2 ]] || _gha_fail 2 "Option --depth requires a value."
+                        _GHA_SM_DEPTH="$2"; _GHA_SM_OPTS+=("$1" "$2"); shift ;;
+                    --depth=*) _GHA_SM_DEPTH="${1#--depth=}"; _GHA_SM_OPTS+=("$1") ;;
+                    --reference | -j | --jobs | --filter | --ref-format)
+                        [[ $# -ge 2 ]] || _gha_fail 2 "Option $1 requires a value."
+                        _GHA_SM_OPTS+=("$1" "$2"); shift ;;
+                    -*) _GHA_SM_OPTS+=("$1") ;;
+                    *) sm_pathspecs+=("$1") ;;
+                esac
+                shift
+            done
+            if [[ -n "$_GHA_SM_DEPTH" && ! "$_GHA_SM_DEPTH" =~ ^[0-9]+$ ]]; then
+                _gha_fail 2 "--depth must be a number: $_GHA_SM_DEPTH"
+            fi
+            ;;
         check)
             [[ $# -le 1 ]] || _gha_fail 2 "Usage: rk git-app check [repo-url | remote]"
             target="${1:-}"
@@ -1643,6 +2376,30 @@ EOF
     fi
     _gha_log info "Configuration OK (host: $GH_HOST${_GHA_PROFILE:+, profile: $_GHA_PROFILE}, key: $key_display)"
 
+    # ---- submodule update: tokens per level, see _gha_sm_update ----
+    if [[ "$action" == "submodule" ]]; then
+        if [[ "$_GHA_DRY_RUN" == "1" ]]; then
+            _gha_check_private_key
+            _gha_make_jwt
+            _GHA_JWT=""
+            _gha_log info "DRY RUN: no network requests are made and no token is minted"
+        fi
+        local -a sm_paths=()
+        local p
+        if [[ ${#sm_pathspecs[@]} -gt 0 ]]; then
+            # Pathspecs are relative to the current directory, as in git.
+            _gha_sm_gitlinks "$PWD" --full-name --error-unmatch -- "${sm_pathspecs[@]}" > "$_GHA_TMP_DIR/sm-paths"
+            while IFS= read -r -d '' p; do sm_paths+=("$p"); done < "$_GHA_TMP_DIR/sm-paths"
+            if [[ ${#sm_paths[@]} -eq 0 ]]; then
+                _gha_log warn "No submodules match: ${sm_pathspecs[*]}"
+                return 0
+            fi
+        fi
+        _gha_sm_update "$repo_dir" 1 ${sm_paths[@]+"${sm_paths[@]}"}
+        if [[ "$_GHA_DRY_RUN" != "1" ]]; then _gha_log info "Submodule update completed successfully"; fi
+        return 0
+    fi
+
     # ---- Dry run: local validation only, then describe what would happen ----
     if [[ "$_GHA_DRY_RUN" == "1" ]]; then
         _gha_check_private_key
@@ -1659,6 +2416,10 @@ EOF
         fi
         if [[ ${#_GHA_CMD[@]} -gt 0 ]]; then
             _gha_log info "Would run: git -c credential.helper= $(_gha_quote_cmd "${_GHA_CMD[@]}")"
+        fi
+        if [[ "$clone_recurse" == "1" ]]; then
+            _gha_log info "Would then run in ${destination:-$_GHA_REPO_NAME}: git-app submodule update --init --recursive${clone_sm_paths[*]:+ -- ${clone_sm_paths[*]}}"
+            _gha_log info "Submodule repositories are known only after the clone; their token is minted then"
         fi
         if [[ "$action" == "token" ]]; then
             _gha_log info "Would print the token on stdout and leave it valid until it expires (not revoked)"
@@ -1738,6 +2499,13 @@ EOF
     if ! _gha_session_reuse "$perm"; then
         _gha_mint_and_validate "$perm"
     fi
+    if [[ -z "$_GHA_TOKEN_REPOS" ]]; then
+        if [[ -n "$_GHA_REPO_NAME" ]]; then
+            _GHA_TOKEN_REPOS="$(_gha_lower "${_GHA_REPO_OWNER}/${_GHA_REPO_NAME}")"
+        else
+            _GHA_TOKEN_REPOS="*"
+        fi
+    fi
     _gha_write_askpass
 
     case "$action" in
@@ -1745,6 +2513,27 @@ EOF
             _gha_log info "Cloning $repo_url"
             _gha_git_url "${_GHA_CMD[@]}"
             _gha_configure_identity "${destination:-$_GHA_REPO_NAME}"
+            if [[ "$clone_recurse" == "1" ]]; then
+                local wt
+                wt="$(cd "${destination:-$_GHA_REPO_NAME}" && pwd -P)" ||
+                    _gha_fail 1 "Cloned working tree not found: ${destination:-$_GHA_REPO_NAME}"
+                _GHA_SM_INIT=1
+                _GHA_SM_RECURSIVE=1
+                _GHA_SM_QUIET="$clone_sm_quiet"
+                _GHA_SM_OPTS=(--init ${clone_sm_opts[@]+"${clone_sm_opts[@]}"})
+                if [[ "$clone_sm_shallow" == "1" ]]; then _GHA_SM_DEPTH=1; _GHA_SM_OPTS+=(--depth 1); fi
+                if [[ "$clone_sm_remote" == "1" ]]; then _GHA_SM_REMOTE=1; _GHA_SM_OPTS+=(--remote); fi
+                local -a csm_paths=()
+                local p
+                if [[ ${#clone_sm_paths[@]} -gt 0 ]]; then
+                    _gha_sm_gitlinks "$wt" --error-unmatch -- "${clone_sm_paths[@]}" > "$_GHA_TMP_DIR/sm-paths"
+                    while IFS= read -r -d '' p; do csm_paths+=("$p"); done < "$_GHA_TMP_DIR/sm-paths"
+                fi
+                if [[ ${#clone_sm_paths[@]} -eq 0 || ${#csm_paths[@]} -gt 0 ]]; then
+                    _gha_log info "Updating submodules of $wt"
+                    _gha_sm_update "$wt" 1 ${csm_paths[@]+"${csm_paths[@]}"}
+                fi
+            fi
             ;;
         fetch)
             _gha_configure_identity "$repo_dir"
