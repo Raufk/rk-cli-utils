@@ -2560,8 +2560,15 @@ EOF
                 done
                 _GHA_REPO_OWNER="$saved_owner"; _GHA_REPO_NAME="$saved_name"; _GHA_NORMALIZED_URL="$saved_url"
                 _gha_rcfg_to_env
-                # Fetch the managed remotes by name, not --all, so skipped remotes are never contacted.
-                _gha_git_env "$repo_dir" fetch ${_GHA_OPTS[@]+"${_GHA_OPTS[@]}"} "${managed[@]}"
+                # Fetch the managed remotes by name, not --all, so skipped remotes are
+                # never contacted. git refuses "--all <names>" (it reads the names as
+                # refspecs), so drop --all and use --multiple <names>.
+                local -a fopts=()
+                local o
+                for o in ${_GHA_OPTS[@]+"${_GHA_OPTS[@]}"}; do
+                    [[ "$o" == "--all" ]] || fopts+=("$o")
+                done
+                _gha_git_env "$repo_dir" fetch ${fopts[@]+"${fopts[@]}"} --multiple "${managed[@]}"
             fi
             ;;
         pull)
