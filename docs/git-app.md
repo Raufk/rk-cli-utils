@@ -237,6 +237,15 @@ git-app --profile oss config   # inspect effective config for 'oss'
 
 If a remote URL contains credentials (for example `https://x-access-token:<token>@github.example.com/org/repo.git`), `git-app` ignores the embedded credentials. It uses the cleaned URL and the App token for `fetch`, `pull`, `push`, `ls-remote`, and `clone`. The stored remote configuration is not modified.
 
+`git-app` always talks to the repository over HTTPS, even when the remote is stored in SSH form (`git@host:org/repo.git`, `ssh://git@host/org/repo`) or a global rule rewrites HTTPS to SSH, such as:
+
+```ini
+[url "git@github.example.com:"]
+    insteadOf = https://github.example.com/
+```
+
+For its own git process only, `git-app` maps the remote's stored URLs of the same repository (`url`, `pushurl`) to the clean HTTPS URL. It also adds a full-URL rule that takes precedence over host-wide `insteadOf` rewrites. These settings are passed through the environment, so stored tokens never appear in the process list. Your git configuration is left unchanged, and plain `git` commands still use it.
+
 ### Validation & Diagnosis (`check`)
 
 Validates the full authentication chain against GitHub:

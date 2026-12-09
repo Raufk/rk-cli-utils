@@ -121,6 +121,76 @@ test_assert "git-app with dynamic get_env in PATH" env -i PATH="$MOCK_BIN:$ROOT_
 # 10. Security denial check
 test_assert "git-app rejects dangerous --upload-pack option" bash -c "! rk git-app --dry-run clone --upload-pack /bad/exec https://github.ibm.com/org/repo.git 2>/dev/null"
 
+# 11. Remote URL pinning: global https->ssh rewrite and embedded credentials
+RU_REPO="$TMP_TEST_DIR/ru_repo"
+RU_HOME="$TMP_TEST_DIR/ru_home"
+RU_CLEAN="https://github.ibm.com/lakehouse/infra-baseline.git"
+mkdir -p "$RU_HOME"
+git init -q "$RU_REPO"
+git config --file "$RU_HOME/.gitconfig" url."git@github.ibm.com:".insteadOf "https://github.ibm.com/"
+# Prints "<first fetch URL>|<push URLs, space-separated>" as git-app would resolve them.
+ru_resolve() {
+    HOME="$RU_HOME" GH_HOST=https://github.ibm.com bash -c '
+        set -euo pipefail
+        source "$1/git.sh"
+        _GHA_RCFG_K=(); _GHA_RCFG_V=()
+        _gha_remote_cfg "$2" origin "$3"
+        _gha_rcfg_to_env
+        export "${_GHA_CFG_ENV[@]}"
+        f="$(git -C "$2" remote get-url origin)"
+        p="$(git -C "$2" remote get-url --push --all origin | tr "\n" " ")"
+        printf "%s|%s" "$f" "${p% }"
+    ' _ "$SCRIPT_DIR" "$RU_REPO" "$RU_CLEAN"
+}
+ru_expect() { [ "$(ru_resolve)" = "$RU_CLEAN|$RU_CLEAN" ]; }
+
+git -C "$RU_REPO" remote add origin "https://x-access-token:OLD_TOKEN@github.ibm.com/lakehouse/infra-baseline.git"
+test_assert "global insteadOf rewrites plain git push to SSH (precondition)" bash -c "HOME='$RU_HOME' git -C '$RU_REPO' -c remote.origin.pushurl='$RU_CLEAN' remote get-url --push origin | grep -q '^git@'"
+test_assert "embedded-token remote + global SSH rewrite resolve to clean HTTPS" ru_expect
+git -C "$RU_REPO" remote set-url origin "git@github.ibm.com:lakehouse/infra-baseline.git"
+test_assert "SCP-style SSH remote resolves to clean HTTPS" ru_expect
+git -C "$RU_REPO" remote set-url origin "ssh://git@github.ibm.com/lakehouse/infra-baseline"
+test_assert "ssh:// remote without .git resolves to clean HTTPS" ru_expect
+git -C "$RU_REPO" remote set-url origin "$RU_CLEAN"
+git -C "$RU_REPO" remote set-url --push origin "$RU_CLEAN"
+test_assert "stored HTTPS pushurl is kept off SSH and pushed once" ru_expect
+git -C "$RU_REPO" remote set-url --push origin "https://x-access-token:OLD_TOKEN@github.ibm.com/lakehouse/infra-baseline.git"
+test_assert "stored pushurl with embedded token resolves to clean HTTPS once" ru_expect
+test_assert "url key ignores scheme, credentials, case and .git" bash -c '
+    source "$1/git.sh"
+    a="$(_gha_url_key "https://x-access-token:T@GitHub.ibm.com/Lakehouse/Repo.git")"
+    b="$(_gha_url_key "git@github.ibm.com:lakehouse/repo")"
+    c="$(_gha_url_key "ssh://git@github.ibm.com:22/lakehouse/repo.git/")"
+    [ "$a" = "github.ibm.com/lakehouse/repo" ] && [ "$a" = "$b" ] && [ "$b" = "$c" ]
+' _ "$SCRIPT_DIR"
+test_assert "remote of another repository is not remapped" bash -c '
+    source "$1/git.sh"
+    [ "$(_gha_url_key "https://github.ibm.com/other/repo.git")" != "$(_gha_url_key "$2")" ]
+' _ "$SCRIPT_DIR" "$RU_CLEAN"
+
+# 12. Real transport under a global HTTPS->SSH rewrite (no network: SSH is
+#     stubbed, HTTPS goes to a closed local proxy port and fails fast)
+git config --file "$RU_HOME/.gitconfig" http.proxy "http://127.0.0.1:1"
+git -C "$RU_REPO" -c user.name=t -c user.email=t@example.com commit -q --allow-empty --no-verify -m init
+git -C "$RU_REPO" config --unset-all remote.origin.pushurl || true
+git -C "$RU_REPO" remote set-url origin "https://x-access-token:OLD_TOKEN@github.ibm.com/lakehouse/infra-baseline.git"
+# ru_uses_https <push|fetch|ls-remote>: true when git did not fall back to SSH
+ru_uses_https() {
+    ! HOME="$RU_HOME" GH_HOST=https://github.ibm.com GIT_SSH_COMMAND='echo TRANSPORT=SSH >&2; exit 1' bash -c '
+        source "$1/git.sh"
+        _GHA_TOKEN=fake; _GHA_TMP_DIR="$(mktemp -d)"; _gha_write_askpass
+        _GHA_NORMALIZED_URL="$3"
+        case "$4" in
+            ls-remote) _gha_git_url ls-remote "$3" ;;
+            *) _gha_git_remote "$2" origin -C "$2" "$4" origin HEAD ;;
+        esac
+        rm -rf "$_GHA_TMP_DIR"
+    ' _ "$SCRIPT_DIR" "$RU_REPO" "$RU_CLEAN" "$1" 2>&1 | grep -q "TRANSPORT=SSH"
+}
+test_assert "push uses HTTPS despite global SSH rewrite" ru_uses_https push
+test_assert "fetch uses HTTPS despite global SSH rewrite" ru_uses_https fetch
+test_assert "ls-remote/clone URL uses HTTPS despite global SSH rewrite" ru_uses_https ls-remote
+
 echo "=========================================="
 echo "TOTAL: Passed: $PASS, Failed: $FAIL"
 echo "=========================================="

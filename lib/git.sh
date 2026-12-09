@@ -33,6 +33,9 @@ _GHA_REPO_NAME=""
 _GHA_HTTP_CODE=""
 _GHA_HTTP_BODY=""
 _GHA_NORMALIZED_URL=""
+_GHA_RCFG_K=()            # per-process git config keys for remotes (_gha_remote_cfg)
+_GHA_RCFG_V=()            # ... and their values
+_GHA_CFG_ENV=()           # GIT_CONFIG_COUNT/KEY_n/VALUE_n built from them
 _GHA_KEY_FILE=""
 _GHA_PROXY=""             # proxy from git's http.<GH_HOST>.proxy (passed to curl)
 
@@ -1178,18 +1181,99 @@ _gha_managed_remotes() {
     done < <(git -C "$repo_dir" remote)
 }
 
-# Pushes and fetches go to the remote by name. A remote URL that embeds a
-# credential (for example x-access-token:...@host) would be sent in place of
-# the App token, so git-app points this process at the clean, normalized URL
-# for its own run. Nothing is written to any config file.
+# _gha_url_key <url>: "host/owner/repo" in lower case, without scheme,
+# credentials, user, port or .git suffix. Prints nothing for unknown forms.
+_gha_url_key() {
+    local u="$1" h p
+    case "$u" in
+        https://*) u="${u#https://}"; u="${u#*@}"; h="${u%%/*}"; p="${u#*/}" ;;
+        ssh://*) u="${u#ssh://}"; u="${u#*@}"; h="${u%%/*}"; p="${u#*/}" ;;
+        *@*:*) u="${u#*@}"; h="${u%%:*}"; p="${u#*:}" ;;
+        *) return 0 ;;
+    esac
+    h="${h%%:*}"
+    while [[ "$p" == /* ]]; do p="${p#/}"; done
+    while [[ "$p" == */ ]]; do p="${p%/}"; done
+    p="${p%.git}"
+    _gha_lower "$h/$p"
+}
+
+# Config pairs that make git use <clean> for <remote> in this process only.
+# Appends to _GHA_RCFG_K / _GHA_RCFG_V. Nothing is written to any config file.
+#
+# - remote.<remote>.url / pushurl = <clean>. Setting these through GIT_CONFIG_*
+#   ADDS a value; the stored URL stays first in the list and fetch/pull use it.
+# - url.<clean>.insteadOf = <stored value>, for each stored url/pushurl of the
+#   same repository (e.g. one with an embedded x-access-token or an SSH form),
+#   so the stored values also resolve to <clean> and the App token is used.
+# - url.<clean>.insteadOf = <clean>: git applies the longest matching
+#   insteadOf prefix, once. A full-URL identity rule beats host-wide rules
+#   such as url."git@host:".insteadOf "https://host/" (which would send the
+#   operation over SSH) without changing the user's configuration.
+# _gha_remote_cfg <repo_dir> <remote> <clean-url>
+_gha_remote_cfg() {
+    local repo_dir="$1" remote="$2" clean="$3" key v
+    local stored_push=0 mapped_push=0
+    key="$(_gha_url_key "$clean")"
+
+    _GHA_RCFG_K+=("url.${clean}.insteadOf" "remote.${remote}.url")
+    _GHA_RCFG_V+=("$clean" "$clean")
+
+    while IFS= read -r v; do
+        [[ -n "$v" && "$v" != "$clean" ]] || continue
+        [[ "$(_gha_url_key "$v")" == "$key" ]] || continue
+        _GHA_RCFG_K+=("url.${clean}.insteadOf")
+        _GHA_RCFG_V+=("$v")
+    done < <(git -C "$repo_dir" config --local --get-all "remote.${remote}.url" 2>/dev/null || true)
+
+    while IFS= read -r v; do
+        [[ -n "$v" ]] || continue
+        stored_push=$((stored_push + 1))
+        [[ "$(_gha_url_key "$v")" == "$key" ]] || continue
+        mapped_push=$((mapped_push + 1))
+        if [[ "$v" != "$clean" ]]; then
+            _GHA_RCFG_K+=("url.${clean}.insteadOf")
+            _GHA_RCFG_V+=("$v")
+        fi
+    done < <(git -C "$repo_dir" config --local --get-all "remote.${remote}.pushurl" 2>/dev/null || true)
+
+    # Stored push URLs that all point at this repository now resolve to <clean>;
+    # adding another pushurl would make git push twice.
+    if (( stored_push == 0 || mapped_push != stored_push )); then
+        _GHA_RCFG_K+=("remote.${remote}.pushurl")
+        _GHA_RCFG_V+=("$clean")
+    fi
+}
+
+# Sets _GHA_CFG_ENV (GIT_CONFIG_COUNT/KEY_n/VALUE_n) from _GHA_RCFG_K / _GHA_RCFG_V.
+_gha_rcfg_to_env() {
+    local i n=${#_GHA_RCFG_K[@]}
+    _GHA_CFG_ENV=("GIT_CONFIG_COUNT=$n")
+    for ((i = 0; i < n; i++)); do
+        _GHA_CFG_ENV+=("GIT_CONFIG_KEY_$i=${_GHA_RCFG_K[i]}" "GIT_CONFIG_VALUE_$i=${_GHA_RCFG_V[i]}")
+    done
+}
+
+# Pushes and pulls go to the remote by name, pinned to the clean, normalized
+# URL (see _gha_remote_cfg). Values go through the environment, not argv, so
+# stored credentials never appear in the process list.
+# _gha_git_remote <repo_dir> <remote> <git args...>
 _gha_git_remote() {
-    local remote="$1"; shift
-    GIT_CONFIG_COUNT=2 \
-    GIT_CONFIG_KEY_0="remote.${remote}.url" \
-    GIT_CONFIG_VALUE_0="$_GHA_NORMALIZED_URL" \
-    GIT_CONFIG_KEY_1="remote.${remote}.pushurl" \
-    GIT_CONFIG_VALUE_1="$_GHA_NORMALIZED_URL" \
-        _gha_git "$@"
+    local repo_dir="$1" remote="$2"; shift 2
+    _GHA_RCFG_K=(); _GHA_RCFG_V=()
+    _gha_remote_cfg "$repo_dir" "$remote" "$_GHA_NORMALIZED_URL"
+    _gha_rcfg_to_env
+    ( export "${_GHA_CFG_ENV[@]}"; _gha_git "$@" )
+}
+
+# clone and ls-remote take the clean URL directly; pin it against host-wide
+# insteadOf rewrites (e.g. HTTPS -> SSH) with the full-URL identity rule.
+# _gha_git_url <git args...>
+_gha_git_url() {
+    _GHA_RCFG_K=("url.${_GHA_NORMALIZED_URL}.insteadOf")
+    _GHA_RCFG_V=("$_GHA_NORMALIZED_URL")
+    _gha_rcfg_to_env
+    ( export "${_GHA_CFG_ENV[@]}"; _gha_git "$@" )
 }
 
 # Runs git (with the App token) and the config pairs in _GHA_CFG_ENV.
@@ -1659,14 +1743,14 @@ EOF
     case "$action" in
         clone)
             _gha_log info "Cloning $repo_url"
-            _gha_git "${_GHA_CMD[@]}"
+            _gha_git_url "${_GHA_CMD[@]}"
             _gha_configure_identity "${destination:-$_GHA_REPO_NAME}"
             ;;
         fetch)
             _gha_configure_identity "$repo_dir"
             if [[ -n "$_GHA_NORMALIZED_URL" ]]; then
                 _gha_log info "Fetching from remote $remote"
-                _gha_git_remote "$remote" "${_GHA_CMD[@]}"
+                _gha_git_remote "$repo_dir" "$remote" "${_GHA_CMD[@]}"
             else
                 # fetch --all: fetch only the remotes on GH_HOST (option 3).
                 local -a managed=()
@@ -1677,14 +1761,16 @@ EOF
                     _gha_fail 2 "No remotes on $GH_HOST to fetch from." \
                         "Add a remote on $GH_HOST, or fetch other remotes with 'git fetch <remote>'."
                 _gha_log info "Fetching from remotes on $GH_HOST: ${managed[*]}"
-                # Pin each managed remote to its clean URL (no embedded token).
-                local -a cfg=() ; local i=0 clean
+                # Pin each managed remote to its clean HTTPS URL (no embedded
+                # token, no SSH rewrite); see _gha_remote_cfg.
+                local saved_owner="$_GHA_REPO_OWNER" saved_name="$_GHA_REPO_NAME" saved_url="$_GHA_NORMALIZED_URL"
+                _GHA_RCFG_K=(); _GHA_RCFG_V=()
                 for name in "${managed[@]}"; do
-                    clean="$(git -C "$repo_dir" remote get-url "$name" | sed -E 's#^(https?://)[^/]*@#\1#')"
-                    cfg+=(GIT_CONFIG_KEY_$i="remote.$name.url" GIT_CONFIG_VALUE_$i="$clean"); i=$((i + 1))
-                    cfg+=(GIT_CONFIG_KEY_$i="remote.$name.pushurl" GIT_CONFIG_VALUE_$i="$clean"); i=$((i + 1))
+                    _gha_parse_repo_url "$(git -C "$repo_dir" remote get-url "$name")"
+                    _gha_remote_cfg "$repo_dir" "$name" "$_GHA_NORMALIZED_URL"
                 done
-                _GHA_CFG_ENV=("GIT_CONFIG_COUNT=$i" "${cfg[@]}")
+                _GHA_REPO_OWNER="$saved_owner"; _GHA_REPO_NAME="$saved_name"; _GHA_NORMALIZED_URL="$saved_url"
+                _gha_rcfg_to_env
                 # Fetch the managed remotes by name, not --all, so skipped remotes are never contacted.
                 _gha_git_env "$repo_dir" fetch ${_GHA_OPTS[@]+"${_GHA_OPTS[@]}"} "${managed[@]}"
             fi
@@ -1692,16 +1778,16 @@ EOF
         pull)
             _gha_configure_identity "$repo_dir"
             _gha_log info "Pulling from remote $remote"
-            _gha_git_remote "$remote" "${_GHA_CMD[@]}"
+            _gha_git_remote "$repo_dir" "$remote" "${_GHA_CMD[@]}"
             ;;
         push)
             _gha_configure_identity "$repo_dir"
             _gha_log info "Pushing to remote $remote"
-            _gha_git_remote "$remote" "${_GHA_CMD[@]}"
+            _gha_git_remote "$repo_dir" "$remote" "${_GHA_CMD[@]}"
             ;;
         ls-remote)
             _gha_log info "Listing remote references for $repo_url"
-            _gha_git "${_GHA_CMD[@]}"
+            _gha_git_url "${_GHA_CMD[@]}"
             ;;
     esac
 
